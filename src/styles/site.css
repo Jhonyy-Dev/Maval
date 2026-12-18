@@ -390,3 +390,7 @@ footer{padding-block:72px 40px}
 .game-on .launch,.game-on .tease{opacity:0;pointer-events:none}
 @media(max-width:520px){.chat{right:8px;left:8px;bottom:8px;width:auto;height:min(82vh,640px)}.launch{right:14px;bottom:14px}.tease{right:14px;bottom:96px}}
 @media(prefers-reduced-motion:reduce){*,*::before,*::after{animation-duration:.01ms!important;animation-iteration-count:1!important;transition-duration:.01ms!important;scroll-behavior:auto!important}.tick .tr,.mt{animation:none}}
+
+/* Boarding passes use the opposite theme: light tickets on the dark site, dark tickets on the light site. */
+.pass{color:var(--ink);--card:#FFFFFF;--raise:#F6F5F1;--ink:#0B0B0D;--mute:#55555D;--acc-ink:#8A4F00;--line:rgba(11,11,13,.12);--guide:rgba(11,11,13,.24)}
+:root[data-mode=light] .pass{--card:#0E0E11;--raise:#15151A;--ink:#F2F2EF;--mute:#A3A3AB;--acc-ink:#FFC24D;--line:rgba(242,242,239,.1);--guide:rgba(242,242,239,.22)}
