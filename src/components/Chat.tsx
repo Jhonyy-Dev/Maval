@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { BotAvatar } from './BotAvatar';
 import { Close, Mic, Minus, Phone, PhoneOff, Send } from './Icons';
-import { askAssistant, requestBooking, transcribe, type ChatTurn } from '../lib/api';
+import { askAssistant, requestBooking, transcribe, voiceTurn, type ChatTurn } from '../lib/api';
+import { AudioQueue } from '../lib/audioQueue';
 import { canRecord, record, type Recording } from '../lib/recorder';
 import { chatBus } from '../lib/store';
-import { BOOKING_SERVICES, BOOKING_SLOTS, PHONE_LABEL } from '../data/content';
+import { ASSISTANT_VOICE, BOOKING_SERVICES, BOOKING_SLOTS, PHONE_LABEL } from '../data/content';
 import type { BotState } from '../engine/bot';
 
 const uiEs = () => !!navigator.language?.toLowerCase().startsWith('es');
@@ -14,7 +15,8 @@ const fmtSecs = (n: number) => `${Math.floor(n / 60)}:${String(n % 60).padStart(
 type NewItem =
   | { kind: 'me' | 'bot' | 'sys'; text: string }
   | { kind: 'book'; service?: string }
-  | { kind: 'voice'; url: string; text?: string; failed?: boolean };
+  | { kind: 'voice'; url: string; text?: string; failed?: boolean }
+  | { kind: 'botvoice'; text: string; url?: string; live?: boolean };
 type Item = NewItem & { id: number };
 
 const CHIPS = ['What services do you offer?', 'How much does a website cost?', 'Book a free call', '¿Hablan español?'];
@@ -107,13 +109,14 @@ export function Chat() {
   const busyRef = useRef(false);
   const callOn = useRef(false);
   const recRef = useRef<Recording | null>(null);
+  const audioRef = useRef<AudioQueue | null>(null);
   const lastLevel = useRef(0);
   const msgsRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
 
   const push = useCallback((it: NewItem) => { const id = ++idc.current; setItems((a) => [...a, { ...it, id } as Item]); return id; }, []);
-  const patch = useCallback((id: number, p: Partial<Extract<Item, { kind: 'voice' }>>) =>
-    setItems((a) => a.map((x) => (x.id === id && x.kind === 'voice' ? { ...x, ...p } : x))), []);
+  const patch = useCallback((id: number, p: { text?: string; url?: string; failed?: boolean; live?: boolean }) =>
+    setItems((a) => a.map((x) => (x.id === id && (x.kind === 'voice' || x.kind === 'botvoice') ? ({ ...x, ...p } as Item) : x))), []);
   const onLevel = useCallback((v: number) => { if (Math.abs(v - lastLevel.current) > 0.06) { lastLevel.current = v; setLevel(v); } }, []);
   useEffect(() => { const m = msgsRef.current; if (m) m.scrollTop = m.scrollHeight; }, [items, busy]);
 
@@ -202,19 +205,47 @@ export function Chat() {
       push({ kind: 'sys', text: T('No se pudo usar el micrófono. Revisa el permiso del navegador.', 'The microphone is not available. Check the browser permission.') });
     }
   };
+  /* A voice note gets a spoken answer: the server hears, thinks and speaks in one request,
+     and the first sentence starts playing while the rest is still being synthesized. */
   const sendNote = async (blob: Blob) => {
     if (busyRef.current) return;
-    busyRef.current = true; setBusy(true); setFace('listen');
+    busyRef.current = true; setBusy(true); setFace('listen'); setChips([]);
     const id = push({ kind: 'voice', url: URL.createObjectURL(blob) });
-    let text = '';
-    try { text = await transcribe(blob); } catch { /* handled below */ }
-    if (text) {
-      patch(id, { text });
-      await reply(text);
+    const q = new AudioQueue(); audioRef.current = q;
+    q.onStart = () => setFace('talk');
+    let got = false, heard = '', replyId = 0, answered = false;
+    try {
+      await voiceTurn({ audio: blob, history: hist.current, mode: 'note', voice: ASSISTANT_VOICE }, (e) => {
+        got = true;
+        if (e.type === 'heard' && e.text) { heard = e.text; patch(id, { text: heard }); hist.current.push({ role: 'user', content: heard }); setFace('think'); }
+        else if (e.type === 'reply' && e.text) {
+          answered = true;
+          replyId = push({ kind: 'botvoice', text: e.text, live: true });
+          hist.current.push({ role: 'assistant', content: e.text });
+          if (e.booking) showBooking(e.booking.service);
+          setBusy(false);
+        } else if (e.type === 'audio') q.add(e.b64);
+      });
+    } catch { /* falls back below */ }
+    q.close();
+    if (answered) {
+      await q.ended;
+      patch(replyId, { url: q.url(), live: false });
+      setChips(AFTER);
+    } else if (heard) {
+      hist.current.pop(); // the spoken answer failed: answer in text instead
+      await reply(heard);
     } else {
-      patch(id, { failed: true }); setFace('idle');
-      push({ kind: 'bot', text: T('No pude escuchar bien tu audio. ¿Puedes intentarlo de nuevo o escribirme?', "I couldn't hear your voice note clearly. Could you try again, or type it?") });
+      let text = '';
+      if (!got) { try { text = await transcribe(blob); } catch { /* below */ } }
+      if (text) { patch(id, { text }); await reply(text); }
+      else {
+        patch(id, { failed: true });
+        push({ kind: 'bot', text: T('No pude escuchar bien tu audio. ¿Puedes intentarlo de nuevo o escribirme?', "I couldn't hear your voice note clearly. Could you try again, or type it?") });
+      }
     }
+    if (audioRef.current === q) audioRef.current = null;
+    setFace('idle');
     busyRef.current = false; setBusy(false);
   };
 
@@ -231,11 +262,42 @@ export function Chat() {
       setTimeout(done, 15000);
     } catch { done(); }
   });
+  /* One spoken turn of the call with the realistic voice. 'spoken' when the assistant answered out loud,
+     'unheard' when nothing understandable was said, 'failed' when the voice service could not be reached. */
+  const callTurn = async (opts: { audio?: Blob; say?: string }): Promise<'spoken' | 'unheard' | 'failed'> => {
+    const q = new AudioQueue(); audioRef.current = q;
+    q.onStart = () => { setFace('talk'); setCall((c) => ({ ...c, cls: 'speaking', label: 'Maval Assistant' })); };
+    let got = false, heardSomething = !!opts.say, text = opts.say ?? '';
+    try {
+      await voiceTurn({ ...opts, history: hist.current, mode: 'call', voice: ASSISTANT_VOICE }, (e) => {
+        if (!callOn.current) return;
+        got = true;
+        if (e.type === 'heard' && e.text) {
+          heardSomething = true;
+          push({ kind: 'me', text: e.text }); hist.current.push({ role: 'user', content: e.text });
+          setCall((c) => ({ ...c, said: e.text }));
+        } else if (e.type === 'reply' && e.text) {
+          text = e.text;
+          push({ kind: 'bot', text: e.text }); hist.current.push({ role: 'assistant', content: e.text });
+          if (e.booking) showBooking(e.booking.service);
+          setCall((c) => ({ ...c, said: e.text }));
+        } else if (e.type === 'audio') q.add(e.b64);
+      });
+    } catch { /* below */ }
+    q.close();
+    if (!callOn.current) { q.stop(); return 'spoken'; }
+    if (q.hasAudio) { await q.ended; if (audioRef.current === q) audioRef.current = null; setFace('idle'); return 'spoken'; }
+    if (audioRef.current === q) audioRef.current = null;
+    if (text) { setCall((c) => ({ ...c, cls: 'speaking', label: 'Maval Assistant' })); await speak(text); return 'spoken'; }
+    return !got ? 'failed' : heardSomething ? 'failed' : 'unheard';
+  };
+
   /* After the assistant speaks, the mic opens by itself and closes when the visitor stops talking. */
   const listen = async () => {
     if (!callOn.current || recRef.current) return;
     if (!canRecord) { setCall((c) => ({ ...c, cls: '', label: T('Tu turno', 'Your turn'), typed: true, hint: T('Escribe lo que dirías y el asistente te responde en voz alta.', 'Type what you would say and the assistant answers out loud.') })); return; }
     try { speechSynthesis.cancel(); } catch { /* ignore */ }
+    audioRef.current?.stop();
     let r: Recording;
     try { r = await record({ autoStop: true, maxMs: 30_000, onLevel }); }
     catch { setCall((c) => ({ ...c, cls: '', label: T('Micrófono bloqueado', 'Microphone blocked'), typed: true, hint: T('Permite el micrófono o escribe lo que dirías.', 'Allow the microphone, or type what you would say.') })); return; }
@@ -247,7 +309,11 @@ export function Chat() {
     if (!callOn.current) return;
     if (!blob) { setFace('idle'); setCall((c) => ({ ...c, cls: '', label: T('Toca el micrófono para hablar', 'Tap the mic to talk'), hint: '' })); return; }
     setCall((c) => ({ ...c, cls: '', label: T('Pensando…', 'Thinking…'), hint: '' })); setFace('think');
-    let text = '';
+    const res = await callTurn({ audio: blob });
+    if (!callOn.current) return;
+    if (res === 'spoken') { listen(); return; }
+    if (res === 'unheard') { setCall((c) => ({ ...c, cls: '', label: T('No te escuché bien', "I didn't catch that"), hint: T('Toca el micrófono e inténtalo de nuevo, o escríbelo.', 'Tap the mic and try again, or type it.') })); setFace('idle'); return; }
+    let text = ''; // the voice service failed: transcribe and answer with the browser voice
     try { text = await transcribe(blob); } catch { /* handled below */ }
     if (!callOn.current) return;
     if (!text) { setCall((c) => ({ ...c, label: T('No te escuché bien', "I didn't catch that"), typed: true, hint: T('Toca el micrófono e inténtalo de nuevo, o escríbelo.', 'Tap the mic and try again, or type it.') })); setFace('idle'); return; }
@@ -269,10 +335,10 @@ export function Chat() {
     openChat(); callOn.current = true;
     setCall({ on: true, cls: 'ring', label: T('Llamando a Maval Assistant…', 'Calling Maval Assistant…'), said: '', hint: '', typed: !canRecord });
     push({ kind: 'sys', text: 'Voice call started' });
-    await new Promise((r) => setTimeout(r, 1300));
+    await new Promise((r) => setTimeout(r, 900));
     if (!callOn.current) return;
-    setCall((c) => ({ ...c, cls: 'speaking', label: 'Maval Assistant' }));
-    await speak(T('Hola, soy el asistente de Maval. ¿En qué te puedo ayudar con tu proyecto?', "Hi, this is Maval's assistant. How can I help with your project today?"));
+    const greet = T('Hola, soy el asistente de Maval. ¿En qué te puedo ayudar con tu proyecto?', "Hi, this is Maval's assistant. How can I help with your project today?");
+    if ((await callTurn({ say: greet })) !== 'spoken' && callOn.current) await speak(greet);
     listen();
   };
   const endCall = useCallback(() => {
@@ -280,11 +346,13 @@ export function Chat() {
     callOn.current = false;
     try { speechSynthesis.cancel(); } catch { /* ignore */ }
     recRef.current?.cancel(); recRef.current = null;
+    audioRef.current?.stop(); audioRef.current = null;
     setCall({ on: false, cls: '', label: '', said: '', hint: '', typed: !canRecord }); setFace('idle'); setLevel(0);
     push({ kind: 'sys', text: 'Call ended' });
   }, [push]);
   const talk = () => {
     if (recRef.current) { recRef.current.stop(); return; }
+    if (call.cls === 'speaking') { audioRef.current?.stop(); try { speechSynthesis.cancel(); } catch { /* ignore */ } return; } // interrupt: the mic opens next
     listen();
   };
 
@@ -324,6 +392,11 @@ export function Chat() {
           <div className="msgs" ref={msgsRef} aria-live="polite">
             {items.map((it) => it.kind === 'book'
               ? <BookingCard key={it.id} service={it.service} onResult={onBookResult} />
+              : it.kind === 'botvoice'
+                ? <div key={it.id} className="m bot voice">
+                    {it.url ? <audio controls preload="auto" src={it.url} /> : it.live ? <span className="wave" aria-label={T('Hablando', 'Speaking')}><i /><i /><i /><i /><i /></span> : null}
+                    <span className="tr">{it.text}</span>
+                  </div>
               : it.kind === 'voice'
                 ? <div key={it.id} className="m me voice">
                     <audio controls preload="metadata" src={it.url} />

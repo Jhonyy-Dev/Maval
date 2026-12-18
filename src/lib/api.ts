@@ -89,3 +89,46 @@ export async function transcribe(audio: Blob): Promise<string> {
   if (!r.ok) throw new Error(`transcribe ${r.status}`);
   return ((await r.json()) as { text: string }).text;
 }
+
+export type VoiceEvent =
+  | { type: 'heard'; text: string }
+  | { type: 'reply'; text: string; booking: { service?: string } | null }
+  | { type: 'audio'; i: number; b64: string }
+  | { type: 'error'; stage: 'listen' | 'think' | 'speak' }
+  | { type: 'done' };
+
+/* One voice turn on the `voice` Edge Function: hear, think and speak, streamed back sentence by sentence. */
+export async function voiceTurn(
+  opts: { audio?: Blob; say?: string; history?: ChatTurn[]; mode: 'note' | 'call'; voice?: string },
+  onEvent: (e: VoiceEvent) => void,
+): Promise<void> {
+  if (!backendReady) throw new Error('backend not configured');
+  const form = new FormData();
+  if (opts.audio) {
+    const ext = opts.audio.type.includes('mp4') ? 'm4a' : opts.audio.type.includes('ogg') ? 'ogg' : 'webm';
+    form.append('audio', opts.audio, `voice.${ext}`);
+  }
+  if (opts.say) form.append('say', opts.say);
+  form.append('history', JSON.stringify((opts.history ?? []).slice(-14)));
+  form.append('mode', opts.mode);
+  if (opts.voice) form.append('voice', opts.voice);
+  const r = await fetch(`${URL_}/functions/v1/voice`, {
+    method: 'POST',
+    headers: { apikey: KEY ?? '', Authorization: `Bearer ${KEY ?? ''}` },
+    body: form,
+  });
+  if (!r.ok || !r.body) throw new Error(`voice ${r.status}`);
+  const reader = r.body.getReader(), dec = new TextDecoder();
+  let buf = '';
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (value) buf += dec.decode(value, { stream: true });
+    let nl: number;
+    while ((nl = buf.indexOf('\n')) >= 0) {
+      const line = buf.slice(0, nl).trim();
+      buf = buf.slice(nl + 1);
+      if (line) onEvent(JSON.parse(line) as VoiceEvent);
+    }
+    if (done) break;
+  }
+}

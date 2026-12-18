@@ -1,5 +1,6 @@
 export const PHONE = '+19295493683';
 export const PHONE_LABEL = '+1 (929) 549-3683';
+export const ASSISTANT_VOICE = 'Charon'; // Google Chirp 3 HD voice: Charon, Fenrir, Orus, Puck (male) · Aoede, Kore, Leda, Zephyr (female)
 
 export const ROTATING_WORDS = ['Software', 'Web Development', 'UI/UX Design'];
 
