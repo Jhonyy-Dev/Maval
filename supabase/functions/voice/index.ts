@@ -46,7 +46,7 @@ Deno.serve(async (req) => {
         // Synthesize every sentence at once, send them in order as soon as each is ready.
         const jobs = sentences(text).map((s) => { const p = speak(s, voice); p.catch(() => {}); return p; });
         for (let i = 0; i < jobs.length; i++) {
-          try { send({ type: "audio", i, b64: await jobs[i] }); }
+          try { const a = await jobs[i]; send({ type: "audio", i, b64: a.b64, voice: a.voice }); }
           catch (e) { console.error(String(e)); send({ type: "error", stage: "speak" }); break; }
         }
       } catch (e) {

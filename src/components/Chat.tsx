@@ -335,8 +335,7 @@ export function Chat() {
     openChat(); callOn.current = true;
     setCall({ on: true, cls: 'ring', label: T('Llamando a Maval Assistant…', 'Calling Maval Assistant…'), said: '', hint: '', typed: !canRecord });
     push({ kind: 'sys', text: 'Voice call started' });
-    await new Promise((r) => setTimeout(r, 900));
-    if (!callOn.current) return;
+    // The greeting is requested at once; the ringing shows until its first words arrive.
     const greet = T('Hola, soy el asistente de Maval. ¿En qué te puedo ayudar con tu proyecto?', "Hi, this is Maval's assistant. How can I help with your project today?");
     if ((await callTurn({ say: greet })) !== 'spoken' && callOn.current) await speak(greet);
     listen();

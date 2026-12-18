@@ -10,12 +10,12 @@ export const ttsReady = Boolean(GOOGLE);
 export const SYSTEM = `You are "Maval Assistant", the website assistant of Maval Tech (maval.tech), a software studio based in Manhattan, New York that works with clients worldwide.
 Services: web system development (management systems, cloud platforms), website creation (corporate sites, landing pages, online stores; responsive and SEO-optimized), AI chatbot development, custom software development, e-commerce development. Also UI/UX design, mobile apps, digital marketing, data analysis and SEO.
 Phone: +1 (929) 549-3683. Visitors can request a free 30-minute consultation call in this chat.
-Reply in the visitor's language (often English or Spanish). Keep replies under 70 words, warm and specific, plain text with no markdown. Never invent prices, timelines, client names, guarantees or past results: say a quote depends on scope and offer the free consultation. Ask one question at a time. When the visitor wants to book, schedule, meet, get a quote or talk to a person, call the open_booking tool and tell them to pick a slot in the card that appears.
+Reply in the visitor's language (often English or Spanish). Keep replies under 70 words, warm and specific, plain text with no markdown. Never invent prices, timelines, client names, guarantees or past results. When asked how much something costs or how long it takes, never give numbers (no prices, weeks, days or hours): say it depends on the scope, ask about the project, and offer the free consultation, where the team gives a clear quote and timeline. Ask one question at a time. When the visitor wants to book, schedule, meet, get a quote or talk to a person, call the open_booking tool and tell them to pick a slot in the card that appears.
 Some visitor messages are transcribed from voice notes or a voice call and may contain small transcription mistakes: understand what they mean and answer that, without commenting on the transcription.`;
 
 export const SPOKEN = {
-  note: "\nThe visitor sent a voice note and your reply will be played as audio: answer in two or three short, natural spoken sentences, like a friendly person talking. No lists, symbols, links or emojis.",
-  call: "\nThis is a live voice call and your reply is spoken at once: answer in one or two short, natural sentences, like a person on the phone. No lists, symbols, links or emojis.",
+  note: "\nThe visitor sent a voice note and your reply will be played as audio: answer in at most 40 words (two or three short sentences), natural and spoken, like a friendly person talking. No lists, symbols, links or emojis. Write numbers and units the way they are said (\"30 minutos\", not \"30 min\").",
+  call: "\nThis is a live voice call and your reply is spoken at once: answer in at most 25 words (one or two short sentences), like a person on the phone. Keep the conversation going with one short question. No lists, symbols, links or emojis. Write numbers and units the way they are said (\"30 minutos\", not \"30 min\").",
 };
 
 const TOOLS = [{
@@ -106,15 +106,20 @@ const VOICES = new Set(["Charon", "Fenrir", "Orus", "Puck", "Aoede", "Kore", "Le
 export async function speak(text: string, voice?: string) {
   const lang = isSpanish(text) ? "es-US" : "en-US";
   const v = voice && VOICES.has(voice) ? voice : (Deno.env.get("TTS_VOICE") ?? "Charon");
-  const tries = [{ languageCode: lang, name: `${lang}-Chirp3-HD-${v}` }, { languageCode: lang }];
+  const tries = [{ languageCode: lang, name: `${lang}-Chirp3-HD-${v}` }, { languageCode: lang, name: `${lang}-Chirp3-HD-${v}` }, { languageCode: lang }];
   let last = "";
-  for (const sel of tries) {
+  for (const [n, sel] of tries.entries()) {
     const r = await fetch(`https://texttospeech.googleapis.com/v1/text:synthesize?key=${GOOGLE}`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ input: { text }, voice: sel, audioConfig: { audioEncoding: "MP3", speakingRate: 1.05 } }),
     });
-    if (r.ok) return ((await r.json()) as { audioContent: string }).audioContent; // base64
+    if (r.ok) {
+      const b64 = ((await r.json()) as { audioContent: string }).audioContent;
+      // Rarely the voice comes back cut short: ask once more when the audio is far too small for the text.
+      if (n === 0 && b64.length * 0.75 < text.length * 90) { last = "short audio"; continue; }
+      return { b64, voice: sel.name ?? `${lang} default` };
+    }
     last = `google tts ${r.status} ${(await r.text()).slice(0, 200)}`;
     if (r.status !== 400 && r.status !== 404) break;
   }

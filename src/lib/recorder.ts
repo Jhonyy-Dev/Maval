@@ -58,7 +58,7 @@ export async function record({ maxMs = 90_000, autoStop = false, onLevel }: Opti
       onLevel?.(Math.min(1, rms * 9));
       if (rms > 0.025) { heard = true; quietSince = now; }
       if (autoStop) {
-        if (heard && now - quietSince > 850) return stop(); // finished talking
+        if (heard && now - quietSince > 1200) return stop(); // finished talking
         if (!heard && now - t0 > 9000) { cancelled = true; return stop(); } // silence
       }
       raf = requestAnimationFrame(tick);
