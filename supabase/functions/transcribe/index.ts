@@ -1,5 +1,5 @@
 // Turns a visitor's voice note into text with Groq (Whisper). Deploy: supabase functions deploy transcribe
-// Secret: supabase secrets set GROQ_API_KEY=...
+// Secret: GROQ_API_KEY (Supabase dashboard > Edge Functions > Secrets)
 const ORIGINS = ["https://maval.tech", "https://www.maval.tech", "http://localhost:5173"];
 const MAX_BYTES = 4 * 1024 * 1024; // about 2-4 minutes of compressed speech
 const KEY = Deno.env.get("GROQ_API_KEY");
