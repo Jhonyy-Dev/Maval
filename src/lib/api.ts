@@ -74,3 +74,18 @@ export async function askAssistant(messages: ChatTurn[], voice: boolean): Promis
   if (!r.ok) throw new Error(`chat ${r.status}`);
   return r.json();
 }
+
+/* Sends a recorded voice note to the `transcribe` Edge Function (Groq Whisper) and returns the text. */
+export async function transcribe(audio: Blob): Promise<string> {
+  if (!backendReady) throw new Error('backend not configured');
+  const ext = audio.type.includes('mp4') ? 'm4a' : audio.type.includes('ogg') ? 'ogg' : 'webm';
+  const form = new FormData();
+  form.append('audio', audio, `voice.${ext}`);
+  const r = await fetch(`${URL_}/functions/v1/transcribe`, {
+    method: 'POST',
+    headers: { apikey: KEY ?? '', Authorization: `Bearer ${KEY ?? ''}` },
+    body: form,
+  });
+  if (!r.ok) throw new Error(`transcribe ${r.status}`);
+  return ((await r.json()) as { text: string }).text;
+}

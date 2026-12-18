@@ -1,23 +1,20 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { BotAvatar } from './BotAvatar';
 import { Close, Mic, Minus, Phone, PhoneOff, Send } from './Icons';
-import { askAssistant, requestBooking, type ChatTurn } from '../lib/api';
+import { askAssistant, requestBooking, transcribe, type ChatTurn } from '../lib/api';
+import { canRecord, record, type Recording } from '../lib/recorder';
 import { chatBus } from '../lib/store';
 import { BOOKING_SERVICES, BOOKING_SLOTS, PHONE_LABEL } from '../data/content';
 import type { BotState } from '../engine/bot';
 
-/* ---- Web Speech API (Chrome, Edge, Safari) ---- */
-interface Recog {
-  lang: string; interimResults: boolean; continuous: boolean;
-  start(): void; stop(): void;
-  onresult: ((e: { resultIndex: number; results: ArrayLike<{ isFinal: boolean; 0: { transcript: string } }> }) => void) | null;
-  onend: (() => void) | null; onerror: (() => void) | null;
-}
-const SR = (window as unknown as { SpeechRecognition?: new () => Recog; webkitSpeechRecognition?: new () => Recog }).SpeechRecognition
-  ?? (window as unknown as { webkitSpeechRecognition?: new () => Recog }).webkitSpeechRecognition;
-const speechLang = () => (navigator.language?.toLowerCase().startsWith('es') ? 'es-ES' : 'en-US');
+const uiEs = () => !!navigator.language?.toLowerCase().startsWith('es');
+const T = (es: string, en: string) => (uiEs() ? es : en);
+const fmtSecs = (n: number) => `${Math.floor(n / 60)}:${String(n % 60).padStart(2, '0')}`;
 
-type NewItem = { kind: 'me' | 'bot' | 'sys'; text: string } | { kind: 'book'; service?: string };
+type NewItem =
+  | { kind: 'me' | 'bot' | 'sys'; text: string }
+  | { kind: 'book'; service?: string }
+  | { kind: 'voice'; url: string; text?: string; failed?: boolean };
 type Item = NewItem & { id: number };
 
 const CHIPS = ['What services do you offer?', 'How much does a website cost?', 'Book a free call', '¿Hablan español?'];
@@ -99,20 +96,25 @@ export function Chat() {
   const [chips, setChips] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
   const [input, setInput] = useState('');
-  const [mic, setMic] = useState(false);
+  const [recSecs, setRecSecs] = useState<number | null>(null);
+  const [level, setLevel] = useState(0);
   const [face, setFace] = useState<BotState>('idle');
-  const [call, setCall] = useState<{ on: boolean; cls: string; label: string; said: string; hint: string }>({ on: false, cls: '', label: '', said: '', hint: '' });
+  const [call, setCall] = useState<{ on: boolean; cls: string; label: string; said: string; hint: string; typed: boolean }>({ on: false, cls: '', label: '', said: '', hint: '', typed: !canRecord });
   const idc = useRef(0);
   const hist = useRef<ChatTurn[]>([]);
   const bookOpen = useRef(false);
   const greeted = useRef(false);
   const busyRef = useRef(false);
   const callOn = useRef(false);
-  const recog = useRef<Recog | null>(null);
+  const recRef = useRef<Recording | null>(null);
+  const lastLevel = useRef(0);
   const msgsRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
 
-  const push = useCallback((it: NewItem) => setItems((a) => [...a, { ...it, id: ++idc.current }]), []);
+  const push = useCallback((it: NewItem) => { const id = ++idc.current; setItems((a) => [...a, { ...it, id } as Item]); return id; }, []);
+  const patch = useCallback((id: number, p: Partial<Extract<Item, { kind: 'voice' }>>) =>
+    setItems((a) => a.map((x) => (x.id === id && x.kind === 'voice' ? { ...x, ...p } : x))), []);
+  const onLevel = useCallback((v: number) => { if (Math.abs(v - lastLevel.current) > 0.06) { lastLevel.current = v; setLevel(v); } }, []);
   useEffect(() => { const m = msgsRef.current; if (m) m.scrollTop = m.scrollHeight; }, [items, busy]);
 
   const showBooking = useCallback((service?: string) => {
@@ -145,16 +147,24 @@ export function Chat() {
     }
   }, [showBooking]);
 
+  /* The visitor's words (typed, or transcribed from a voice note) go to Claude with the whole conversation. */
+  const reply = useCallback(async (text: string) => {
+    hist.current.push({ role: 'user', content: text }); setChips([]);
+    setFace('think');
+    const answer = await ask(text, false);
+    push({ kind: 'bot', text: answer }); hist.current.push({ role: 'assistant', content: answer });
+    setChips(AFTER);
+    setFace('talk');
+    setTimeout(() => setFace((f) => (f === 'talk' ? 'idle' : f)), Math.min(4000, 600 + answer.length * 25));
+  }, [ask, push]);
+
   const send = useCallback(async (text: string) => {
     if (busyRef.current || !text.trim()) return;
-    busyRef.current = true; setBusy(true); setFace('think');
-    push({ kind: 'me', text }); hist.current.push({ role: 'user', content: text }); setChips([]);
-    const reply = await ask(text, false);
-    push({ kind: 'bot', text: reply }); hist.current.push({ role: 'assistant', content: reply });
-    setChips(AFTER);
-    busyRef.current = false; setBusy(false); setFace('talk');
-    setTimeout(() => setFace((f) => (f === 'talk' ? 'idle' : f)), Math.min(4000, 600 + reply.length * 25));
-  }, [ask, push]);
+    busyRef.current = true; setBusy(true);
+    push({ kind: 'me', text });
+    await reply(text);
+    busyRef.current = false; setBusy(false);
+  }, [reply, push]);
 
   const onBookResult = useCallback((ok: boolean, name: string, summary: string) => {
     if (ok) {
@@ -178,15 +188,34 @@ export function Chat() {
     return () => clearTimeout(t);
   }, []);
 
-  /* ---- dictation in the composer ---- */
-  const toggleMic = () => {
-    if (!SR) return;
-    if (mic) { recog.current?.stop(); return; }
-    const r = new SR(); r.lang = speechLang(); r.interimResults = true; r.continuous = false;
-    const base = input.trim();
-    r.onresult = (e) => { let s = ''; for (let i = 0; i < e.results.length; i++) s += e.results[i][0].transcript; setInput((base + ' ' + s).trim()); };
-    r.onend = () => setMic(false); r.onerror = () => setMic(false);
-    recog.current = r; setMic(true); r.start();
+  /* ---- voice notes: record, transcribe with Groq, answer with Claude ---- */
+  const startNote = async () => {
+    if (!canRecord || recRef.current || busyRef.current) return;
+    try {
+      const r = await record({ maxMs: 120_000 });
+      recRef.current = r; setRecSecs(0);
+      const t0 = Date.now(), iv = window.setInterval(() => setRecSecs(Math.floor((Date.now() - t0) / 1000)), 250);
+      const blob = await r.done;
+      clearInterval(iv); recRef.current = null; setRecSecs(null);
+      if (blob) sendNote(blob);
+    } catch {
+      push({ kind: 'sys', text: T('No se pudo usar el micrófono. Revisa el permiso del navegador.', 'The microphone is not available. Check the browser permission.') });
+    }
+  };
+  const sendNote = async (blob: Blob) => {
+    if (busyRef.current) return;
+    busyRef.current = true; setBusy(true); setFace('listen');
+    const id = push({ kind: 'voice', url: URL.createObjectURL(blob) });
+    let text = '';
+    try { text = await transcribe(blob); } catch { /* handled below */ }
+    if (text) {
+      patch(id, { text });
+      await reply(text);
+    } else {
+      patch(id, { failed: true }); setFace('idle');
+      push({ kind: 'bot', text: T('No pude escuchar bien tu audio. ¿Puedes intentarlo de nuevo o escribirme?', "I couldn't hear your voice note clearly. Could you try again, or type it?") });
+    }
+    busyRef.current = false; setBusy(false);
   };
 
   /* ---- voice call ---- */
@@ -202,49 +231,61 @@ export function Chat() {
       setTimeout(done, 15000);
     } catch { done(); }
   });
-  const readyToTalk = () => setCall((c) => ({ ...c, cls: '', label: SR ? 'Tap the mic and talk' : 'Your turn', hint: SR ? 'Tap the mic, speak, then tap again to send.' : 'Voice input is not available in this browser: type what you would say and the assistant answers out loud.' }));
+  /* After the assistant speaks, the mic opens by itself and closes when the visitor stops talking. */
+  const listen = async () => {
+    if (!callOn.current || recRef.current) return;
+    if (!canRecord) { setCall((c) => ({ ...c, cls: '', label: T('Tu turno', 'Your turn'), typed: true, hint: T('Escribe lo que dirías y el asistente te responde en voz alta.', 'Type what you would say and the assistant answers out loud.') })); return; }
+    try { speechSynthesis.cancel(); } catch { /* ignore */ }
+    let r: Recording;
+    try { r = await record({ autoStop: true, maxMs: 30_000, onLevel }); }
+    catch { setCall((c) => ({ ...c, cls: '', label: T('Micrófono bloqueado', 'Microphone blocked'), typed: true, hint: T('Permite el micrófono o escribe lo que dirías.', 'Allow the microphone, or type what you would say.') })); return; }
+    if (!callOn.current) { r.cancel(); return; }
+    recRef.current = r;
+    setCall((c) => ({ ...c, cls: 'listening', label: T('Te escucho…', 'Listening…'), said: '', hint: T('Habla con naturalidad; cuando termines, te respondo.', "Just talk; I'll answer when you finish.") })); setFace('listen');
+    const blob = await r.done;
+    recRef.current = null; setLevel(0);
+    if (!callOn.current) return;
+    if (!blob) { setFace('idle'); setCall((c) => ({ ...c, cls: '', label: T('Toca el micrófono para hablar', 'Tap the mic to talk'), hint: '' })); return; }
+    setCall((c) => ({ ...c, cls: '', label: T('Pensando…', 'Thinking…'), hint: '' })); setFace('think');
+    let text = '';
+    try { text = await transcribe(blob); } catch { /* handled below */ }
+    if (!callOn.current) return;
+    if (!text) { setCall((c) => ({ ...c, label: T('No te escuché bien', "I didn't catch that"), typed: true, hint: T('Toca el micrófono e inténtalo de nuevo, o escríbelo.', 'Tap the mic and try again, or type it.') })); setFace('idle'); return; }
+    respond(text);
+  };
   const respond = async (q: string) => {
-    if (!callOn.current || !q.trim()) { if (callOn.current) readyToTalk(); return; }
+    if (!callOn.current || !q.trim()) return;
     push({ kind: 'me', text: q }); hist.current.push({ role: 'user', content: q });
-    setCall((c) => ({ ...c, cls: '', label: 'Thinking…', said: '' })); setFace('think');
+    setCall((c) => ({ ...c, cls: '', label: T('Pensando…', 'Thinking…'), said: q })); setFace('think');
     const a = await ask(q, true);
     if (!callOn.current) return;
     push({ kind: 'bot', text: a }); hist.current.push({ role: 'assistant', content: a });
     setCall((c) => ({ ...c, cls: 'speaking', label: 'Maval Assistant' }));
     await speak(a);
-    if (callOn.current) readyToTalk();
+    listen();
   };
   const startCall = async () => {
     if (callOn.current) return;
     openChat(); callOn.current = true;
-    setCall({ on: true, cls: 'ring', label: 'Calling Maval Assistant…', said: '', hint: '' });
+    setCall({ on: true, cls: 'ring', label: T('Llamando a Maval Assistant…', 'Calling Maval Assistant…'), said: '', hint: '', typed: !canRecord });
     push({ kind: 'sys', text: 'Voice call started' });
     await new Promise((r) => setTimeout(r, 1300));
     if (!callOn.current) return;
     setCall((c) => ({ ...c, cls: 'speaking', label: 'Maval Assistant' }));
-    await speak("Hi, this is Maval's assistant. How can I help with your project today?");
-    if (callOn.current) readyToTalk();
+    await speak(T('Hola, soy el asistente de Maval. ¿En qué te puedo ayudar con tu proyecto?', "Hi, this is Maval's assistant. How can I help with your project today?"));
+    listen();
   };
   const endCall = useCallback(() => {
     if (!callOn.current) return;
     callOn.current = false;
     try { speechSynthesis.cancel(); } catch { /* ignore */ }
-    recog.current?.stop();
-    setCall({ on: false, cls: '', label: '', said: '', hint: '' }); setFace('idle');
+    recRef.current?.cancel(); recRef.current = null;
+    setCall({ on: false, cls: '', label: '', said: '', hint: '', typed: !canRecord }); setFace('idle'); setLevel(0);
     push({ kind: 'sys', text: 'Call ended' });
   }, [push]);
   const talk = () => {
-    if (!SR) return;
-    if (call.cls === 'listening') { recog.current?.stop(); return; }
-    try { speechSynthesis.cancel(); } catch { /* ignore */ }
-    const r = new SR(); r.lang = speechLang(); r.interimResults = true; r.continuous = false;
-    let heard = '';
-    r.onresult = (e) => { let s = ''; for (let i = 0; i < e.results.length; i++) s += e.results[i][0].transcript; heard = s; setCall((c) => ({ ...c, said: s })); };
-    r.onend = () => { setFace('idle'); respond(heard); };
-    r.onerror = () => setCall((c) => ({ ...c, hint: 'The microphone was not allowed. You can keep typing in the chat.' }));
-    recog.current = r;
-    setCall((c) => ({ ...c, cls: 'listening', label: 'Listening…', said: '' })); setFace('listen');
-    r.start();
+    if (recRef.current) { recRef.current.stop(); return; }
+    listen();
   };
 
   useEffect(() => {
@@ -283,7 +324,12 @@ export function Chat() {
           <div className="msgs" ref={msgsRef} aria-live="polite">
             {items.map((it) => it.kind === 'book'
               ? <BookingCard key={it.id} service={it.service} onResult={onBookResult} />
-              : <div key={it.id} className={`m ${it.kind}`}>{it.text}</div>)}
+              : it.kind === 'voice'
+                ? <div key={it.id} className="m me voice">
+                    <audio controls preload="metadata" src={it.url} />
+                    <span className="tr">{it.failed ? T('No se pudo transcribir', 'Could not transcribe') : it.text ?? T('Transcribiendo…', 'Transcribing…')}</span>
+                  </div>
+                : <div key={it.id} className={`m ${it.kind}`}>{it.text}</div>)}
             {busy && <div className="m bot"><span className="typing" aria-label="Typing"><i /><i /><i /></span></div>}
           </div>
           <div className="chips">
@@ -293,21 +339,30 @@ export function Chat() {
               }}>{c}</button>
             ))}
           </div>
-          <form className="comp" onSubmit={(e) => { e.preventDefault(); const v = input.trim(); if (!v || busy) return; setInput(''); send(v); }}>
-            <textarea ref={inputRef} rows={1} value={input} placeholder="Write a message…" aria-label="Message" maxLength={1500}
-              onChange={(e) => { setInput(e.target.value); e.target.style.height = 'auto'; e.target.style.height = Math.min(110, e.target.scrollHeight) + 'px'; }}
-              onKeyDown={(e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); e.currentTarget.form?.requestSubmit(); } }} />
-            {SR && <button type="button" className={`ib mic${mic ? ' on' : ''}`} onClick={toggleMic} aria-label={mic ? 'Stop dictation' : 'Dictate'}><Mic /></button>}
-            <button type="submit" className="ib send" aria-label="Send"><Send /></button>
-          </form>
+          {recSecs !== null ? (
+            <div className="comp rec" role="group" aria-label={T('Grabando nota de voz', 'Recording a voice note')}>
+              <button type="button" className="ib" onClick={() => recRef.current?.cancel()} aria-label={T('Descartar audio', 'Discard voice note')}><Close /></button>
+              <span className="rec-t"><i />{T('Grabando', 'Recording')} {fmtSecs(recSecs)}</span>
+              <button type="button" className="ib send" onClick={() => recRef.current?.stop()} aria-label={T('Enviar audio', 'Send voice note')}><Send /></button>
+            </div>
+          ) : (
+            <form className="comp" onSubmit={(e) => { e.preventDefault(); const v = input.trim(); if (!v || busy) return; setInput(''); send(v); }}>
+              <textarea ref={inputRef} rows={1} value={input} placeholder="Write a message…" aria-label="Message" maxLength={1500}
+                onChange={(e) => { setInput(e.target.value); e.target.style.height = 'auto'; e.target.style.height = Math.min(110, e.target.scrollHeight) + 'px'; }}
+                onKeyDown={(e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); e.currentTarget.form?.requestSubmit(); } }} />
+              {canRecord && !input.trim()
+                ? <button type="button" className="ib send" onClick={startNote} disabled={busy || call.on} aria-label={T('Grabar nota de voz', 'Record a voice note')}><Mic /></button>
+                : <button type="submit" className="ib send" aria-label="Send"><Send /></button>}
+            </form>
+          )}
           {call.on && (
             <div className={`call ${call.cls}`}>
-              <div className="orb"><BotAvatar state={face} level={1} /></div>
+              <div className="orb" style={{ '--lv': level } as React.CSSProperties}><BotAvatar state={face} level={call.cls === 'listening' ? 0.3 + level : 1} /></div>
               <div className="st">{call.label}</div>
               <div className="said">{call.said}</div>
-              {!SR && <CallForm onSay={respond} />}
+              {call.typed && <CallForm onSay={respond} />}
               <div className="ctl">
-                {SR && <button className={`talk${call.cls === 'listening' ? ' on' : ''}`} onClick={talk} aria-label="Tap to talk"><Mic /></button>}
+                {canRecord && <button className={`talk${call.cls === 'listening' ? ' on' : ''}`} onClick={talk} aria-label={call.cls === 'listening' ? T('Terminar de hablar', 'Done talking') : T('Hablar', 'Talk')}><Mic /></button>}
                 <button className="end" onClick={endCall} aria-label="End call"><PhoneOff /></button>
               </div>
               <p className="hint">{call.hint}</p>

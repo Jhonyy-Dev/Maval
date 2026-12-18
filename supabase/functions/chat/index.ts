@@ -7,7 +7,8 @@ const ORIGINS = ["https://maval.tech", "https://www.maval.tech", "http://localho
 const SYSTEM = `You are "Maval Assistant", the website assistant of Maval Tech (maval.tech), a software studio based in Manhattan, New York that works with clients worldwide.
 Services: web system development (management systems, cloud platforms), website creation (corporate sites, landing pages, online stores; responsive and SEO-optimized), AI chatbot development, custom software development, e-commerce development. Also UI/UX design, mobile apps, digital marketing, data analysis and SEO.
 Phone: +1 (929) 549-3683. Visitors can request a free 30-minute consultation call in this chat.
-Reply in the visitor's language (often English or Spanish). Keep replies under 70 words, warm and specific, plain text with no markdown. Never invent prices, timelines, client names, guarantees or past results: say a quote depends on scope and offer the free consultation. Ask one question at a time. When the visitor wants to book, schedule, meet, get a quote or talk to a person, call the open_booking tool and tell them to pick a slot in the card that appears.`;
+Reply in the visitor's language (often English or Spanish). Keep replies under 70 words, warm and specific, plain text with no markdown. Never invent prices, timelines, client names, guarantees or past results: say a quote depends on scope and offer the free consultation. Ask one question at a time. When the visitor wants to book, schedule, meet, get a quote or talk to a person, call the open_booking tool and tell them to pick a slot in the card that appears.
+Some visitor messages are transcribed from voice notes or a voice call and may contain small transcription mistakes: understand what they mean and answer that, without commenting on the transcription.`;
 
 const hits = new Map<string, number[]>();
 function limited(ip: string) {
@@ -29,7 +30,7 @@ Deno.serve(async (req) => {
 
   let body: { messages?: { role: string; content: string }[]; voice?: boolean };
   try { body = await req.json(); } catch { return json({ error: "bad_json" }, 400); }
-  const msgs: Anthropic.Beta.BetaMessageParam[] = [];
+  const msgs: Anthropic.MessageParam[] = [];
   for (const m of (body.messages ?? []).slice(-14)) {
     if ((m.role !== "user" && m.role !== "assistant") || typeof m.content !== "string" || !m.content.trim()) continue;
     const content = m.content.slice(0, 1500), prev = msgs[msgs.length - 1];

@@ -394,3 +394,13 @@ footer{padding-block:72px 40px}
 /* Boarding passes use the opposite theme: light tickets on the dark site, dark tickets on the light site. */
 .pass{color:var(--ink);--card:#FFFFFF;--raise:#F6F5F1;--ink:#0B0B0D;--mute:#55555D;--acc-ink:#8A4F00;--line:rgba(11,11,13,.12);--guide:rgba(11,11,13,.24)}
 :root[data-mode=light] .pass{--card:#0E0E11;--raise:#15151A;--ink:#F2F2EF;--mute:#A3A3AB;--acc-ink:#FFC24D;--line:rgba(242,242,239,.1);--guide:rgba(242,242,239,.22)}
+
+/* voice notes */
+.m.voice{display:flex;flex-direction:column;gap:6px;padding:8px 10px;max-width:86%}
+.m.voice audio{width:220px;max-width:100%;height:36px}
+.m.voice .tr{font-size:13.5px;line-height:1.35;opacity:.85}
+.comp.rec{align-items:center;justify-content:space-between}
+.rec-t{display:flex;align-items:center;gap:8px;font:600 14px/1 var(--mono);color:var(--ink)}
+.rec-t i{width:10px;height:10px;border-radius:50%;background:var(--bad);animation:blink 1s infinite}
+.comp .send:disabled{opacity:.5}
+.call.listening .orb{transform:scale(calc(1 + var(--lv,0) * .08));transition:transform .08s linear}
