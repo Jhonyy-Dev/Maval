@@ -100,19 +100,22 @@ export async function listen(audio: File) {
 }
 
 export const isSpanish = (s: string) => /[áéíóúñ¿¡]|\b(hola|gracias|que|para|con|una|los|las|por|cómo|puedo|quiero|tu|su)\b/i.test(s);
-const VOICES = new Set(["Charon", "Fenrir", "Orus", "Puck", "Aoede", "Kore", "Leda", "Zephyr"]);
+const VOICES = new Set([
+  "Charon", "Fenrir", "Orus", "Puck", "Achird", "Algenib", "Algieba", "Alnilam", "Enceladus", "Iapetus", "Rasalgethi", "Sadachbia", "Sadaltager", "Schedar", "Umbriel", "Zubenelgenubi",
+  "Aoede", "Kore", "Leda", "Zephyr", "Achernar", "Autonoe", "Callirrhoe", "Despina", "Erinome", "Gacrux", "Laomedeia", "Pulcherrima", "Sulafat", "Vindemiatrix",
+]);
 
 /** Text to speech with Google Chirp 3 HD. Returns MP3 bytes. */
 export async function speak(text: string, voice?: string) {
   const lang = isSpanish(text) ? "es-US" : "en-US";
-  const v = voice && VOICES.has(voice) ? voice : (Deno.env.get("TTS_VOICE") ?? "Charon");
+  const v = voice && VOICES.has(voice) ? voice : (Deno.env.get("TTS_VOICE") ?? "Sulafat");
   const tries = [{ languageCode: lang, name: `${lang}-Chirp3-HD-${v}` }, { languageCode: lang, name: `${lang}-Chirp3-HD-${v}` }, { languageCode: lang }];
   let last = "";
   for (const [n, sel] of tries.entries()) {
     const r = await fetch(`https://texttospeech.googleapis.com/v1/text:synthesize?key=${GOOGLE}`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ input: { text }, voice: sel, audioConfig: { audioEncoding: "MP3", speakingRate: 1.05 } }),
+      body: JSON.stringify({ input: { text }, voice: sel, audioConfig: { audioEncoding: "MP3", speakingRate: 1.0, sampleRateHertz: 24000 } }),
     });
     if (r.ok) {
       const b64 = ((await r.json()) as { audioContent: string }).audioContent;
@@ -126,8 +129,14 @@ export async function speak(text: string, voice?: string) {
   throw new Error(last);
 }
 
-/** Splits a reply into sentences so the first one can be spoken while the rest is generated. */
+/** Splits a reply in two: the first sentence (spoken at once) and the rest in one piece, so the voice keeps
+ *  its natural flow and there is a single join. */
 export function sentences(text: string) {
+  const all = splitSentences(text);
+  return all.length <= 1 ? all : [all[0], all.slice(1).join(" ")];
+}
+
+function splitSentences(text: string) {
   const parts = text.match(/[^.!?…]+[.!?…]+["')\]]*|[^.!?…]+$/g)?.map((p) => p.trim()).filter(Boolean) ?? [text];
   const out: string[] = [];
   for (const p of parts) {

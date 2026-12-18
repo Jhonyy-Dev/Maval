@@ -2,14 +2,16 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { BotAvatar } from './BotAvatar';
 import { Close, Mic, Minus, Phone, PhoneOff, Send } from './Icons';
 import { askAssistant, requestBooking, transcribe, voiceTurn, type ChatTurn } from '../lib/api';
-import { AudioQueue } from '../lib/audioQueue';
+import { AudioQueue, unlockAudio } from '../lib/audioQueue';
 import { canRecord, record, type Recording } from '../lib/recorder';
 import { chatBus } from '../lib/store';
 import { ASSISTANT_VOICE, BOOKING_SERVICES, BOOKING_SLOTS, PHONE_LABEL } from '../data/content';
 import type { BotState } from '../engine/bot';
+import { getLang, tr, useLang } from '../lib/i18n';
+import { act } from '../lib/track';
 
-const uiEs = () => !!navigator.language?.toLowerCase().startsWith('es');
-const T = (es: string, en: string) => (uiEs() ? es : en);
+/** Spanish first, English second (follows the site language). */
+const T = (es: string, en: string) => tr(en, es);
 const fmtSecs = (n: number) => `${Math.floor(n / 60)}:${String(n % 60).padStart(2, '0')}`;
 
 type NewItem =
@@ -19,8 +21,11 @@ type NewItem =
   | { kind: 'botvoice'; text: string; url?: string; live?: boolean };
 type Item = NewItem & { id: number };
 
-const CHIPS = ['What services do you offer?', 'How much does a website cost?', 'Book a free call', '¿Hablan español?'];
-const AFTER = ['Book a free call', 'Show me your projects', 'Talk to a person'];
+const BOOK_CHIP = () => T('Agendar una llamada gratis', 'Book a free call');
+const CHIPS = () => getLang() === 'es'
+  ? ['¿Qué servicios ofrecen?', '¿Cuánto cuesta una página web?', BOOK_CHIP(), 'Do you speak English?']
+  : ['What services do you offer?', 'How much does a website cost?', BOOK_CHIP(), '¿Hablan español?'];
+const AFTER = () => [BOOK_CHIP(), T('Muéstrame sus proyectos', 'Show me your projects'), T('Quiero hablar con una persona', 'Talk to a person')];
 const isEs = (s: string) => /[áéíóúñ¿¡]|hola|precio|cu[aá]nto|cita|servicio|p[aá]gina|quiero|hablan/i.test(s);
 
 /* Used when the AI function is not deployed or unreachable. */
@@ -50,23 +55,25 @@ function nextWeekdays() {
 }
 
 function BookingCard({ service, onResult }: { service?: string; onResult: (ok: boolean, name: string, summary: string) => void }) {
-  const pre = service ? BOOKING_SERVICES.find((s) => service.toLowerCase().includes(s.toLowerCase().slice(0, 5))) : undefined;
+  const lang = useLang();
+  const pre = service ? BOOKING_SERVICES[lang].find((s) => service.toLowerCase().includes(s.toLowerCase().slice(0, 5))) : undefined;
   const [svc, setSvc] = useState<string | undefined>(pre);
   const [day, setDay] = useState<string>();
   const [time, setTime] = useState<string>();
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
   const [state, setState] = useState<'edit' | 'sending' | 'done'>('edit');
-  const days = useRef(nextWeekdays().map((d) => d.toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric' }))).current;
+  const days = useRef(nextWeekdays().map((d) => d.toLocaleDateString(lang === 'es' ? 'es-ES' : 'en-US', { weekday: 'short', month: 'short', day: 'numeric' }))).current;
   const ok = svc && day && time && name.trim() && /^\S+@\S+\.\S+$/.test(email.trim());
   const locked = state !== 'edit';
   const submit = async () => {
     if (!ok || locked) return;
     setState('sending');
-    const summary = `${svc} call on ${day} at ${time} (New York time)`;
+    const summary = T(`llamada sobre ${svc} el ${day} a las ${time} (hora de Nueva York)`, `${svc} call on ${day} at ${time} (New York time)`);
     try {
       await requestBooking({ service: svc!, day: day!, time: time!, name: name.trim(), email: email.trim() });
       setState('done');
+      act('booking', `Pidió una cita: ${svc}, ${day} a las ${time} (Nueva York), a nombre de ${name.trim()}`);
       onResult(true, name.trim().split(' ')[0], summary);
     } catch {
       setState('edit');
@@ -78,19 +85,20 @@ function BookingCard({ service, onResult }: { service?: string; onResult: (ok: b
   );
   return (
     <div className="book">
-      <h4>Book a free 30-minute call</h4>
-      <div><label>What is it about?</label><Opts list={BOOKING_SERVICES} val={svc} set={setSvc} /></div>
-      <div><label>Day</label><Opts list={days} val={day} set={setDay} /></div>
-      <div><label>Time (New York)</label><Opts list={BOOKING_SLOTS} val={time} set={setTime} /></div>
-      <div><label>Your name<input value={name} onChange={(e) => setName(e.target.value)} autoComplete="name" placeholder="Jane Smith" disabled={locked} maxLength={120} /></label></div>
-      <div><label>Email<input type="email" value={email} onChange={(e) => setEmail(e.target.value)} autoComplete="email" placeholder="jane@company.com" disabled={locked} maxLength={200} /></label></div>
-      <button type="button" className="btn acc" disabled={!ok || locked} onClick={submit}>{state === 'sending' ? 'Sending…' : state === 'done' ? 'Request sent' : 'Request this slot'}</button>
-      <small>We confirm every request by email before the call.</small>
+      <h4>{T('Agenda una llamada gratis de 30 minutos', 'Book a free 30-minute call')}</h4>
+      <div><label>{T('¿Sobre qué es?', 'What is it about?')}</label><Opts list={BOOKING_SERVICES[lang]} val={svc} set={setSvc} /></div>
+      <div><label>{T('Día', 'Day')}</label><Opts list={days} val={day} set={setDay} /></div>
+      <div><label>{T('Hora (Nueva York)', 'Time (New York)')}</label><Opts list={BOOKING_SLOTS} val={time} set={setTime} /></div>
+      <div><label>{T('Tu nombre', 'Your name')}<input value={name} onChange={(e) => setName(e.target.value)} autoComplete="name" placeholder={T('Ana Pérez', 'Jane Smith')} disabled={locked} maxLength={120} /></label></div>
+      <div><label>{T('Correo', 'Email')}<input type="email" value={email} onChange={(e) => setEmail(e.target.value)} autoComplete="email" placeholder={T('ana@empresa.com', 'jane@company.com')} disabled={locked} maxLength={200} /></label></div>
+      <button type="button" className="btn acc" disabled={!ok || locked} onClick={submit}>{state === 'sending' ? T('Enviando…', 'Sending…') : state === 'done' ? T('Solicitud enviada', 'Request sent') : T('Solicitar este horario', 'Request this slot')}</button>
+      <small>{T('Confirmamos cada solicitud por correo antes de la llamada.', 'We confirm every request by email before the call.')}</small>
     </div>
   );
 }
 
 export function Chat() {
+  useLang();
   const [open, setOpen] = useState(false);
   const [min, setMin] = useState(false);
   const [tease, setTease] = useState(false);
@@ -108,6 +116,7 @@ export function Chat() {
   const greeted = useRef(false);
   const busyRef = useRef(false);
   const callOn = useRef(false);
+  const callStart = useRef(0);
   const recRef = useRef<Recording | null>(null);
   const audioRef = useRef<AudioQueue | null>(null);
   const lastLevel = useRef(0);
@@ -130,8 +139,9 @@ export function Chat() {
     setTease(false); setOpen(true); setMin(false);
     if (!greeted.current) {
       greeted.current = true;
-      push({ kind: 'bot', text: "Hi! I'm Maval's assistant. Ask me anything about building your website, app or chatbot, or I can book you a free 30-minute call." });
-      setChips(CHIPS);
+      act('chat', 'Abrió el chat', true);
+      push({ kind: 'bot', text: T('¡Hola! Soy la asistente de Maval. Pregúntame lo que quieras sobre tu página web, app o chatbot, o te agendo una llamada gratis de 30 minutos.', "Hi! I'm Maval's assistant. Ask me anything about building your website, app or chatbot, or I can book you a free 30-minute call.") });
+      setChips(CHIPS());
     }
     setTimeout(() => inputRef.current?.focus({ preventScroll: true }), 80);
   }, [push]);
@@ -141,7 +151,7 @@ export function Chat() {
       const r = await askAssistant(hist.current.slice(-14), voice);
       if (r.booking) showBooking(r.booking.service);
       if (r.text) return r.text;
-      if (r.booking) return isEs(q) ? 'Elige un día y una hora en la tarjeta de abajo.' : 'Pick a day and time in the card below.';
+      if (r.booking) return isEs(q) || getLang() === 'es' ? 'Elige un día y una hora en la tarjeta de abajo.' : 'Pick a day and time in the card below.';
       throw new Error('empty');
     } catch {
       const l = localReply(q);
@@ -156,7 +166,7 @@ export function Chat() {
     setFace('think');
     const answer = await ask(text, false);
     push({ kind: 'bot', text: answer }); hist.current.push({ role: 'assistant', content: answer });
-    setChips(AFTER);
+    setChips(AFTER());
     setFace('talk');
     setTimeout(() => setFace((f) => (f === 'talk' ? 'idle' : f)), Math.min(4000, 600 + answer.length * 25));
   }, [ask, push]);
@@ -165,6 +175,7 @@ export function Chat() {
     if (busyRef.current || !text.trim()) return;
     busyRef.current = true; setBusy(true);
     push({ kind: 'me', text });
+    act('msg', `Escribió en el chat: "${text.slice(0, 140)}"`);
     await reply(text);
     busyRef.current = false; setBusy(false);
   }, [reply, push]);
@@ -172,10 +183,10 @@ export function Chat() {
   const onBookResult = useCallback((ok: boolean, name: string, summary: string) => {
     if (ok) {
       bookOpen.current = true;
-      const msg = `Thanks, ${name}! We received your request: ${summary}. We'll email you to confirm it and send the meeting link.`;
+      const msg = T(`¡Gracias, ${name}! Recibimos tu solicitud: ${summary}. Te escribiremos por correo para confirmarla y enviarte el enlace de la reunión.`, `Thanks, ${name}! We received your request: ${summary}. We'll email you to confirm it and send the meeting link.`);
       push({ kind: 'bot', text: msg }); hist.current.push({ role: 'assistant', content: msg });
     } else {
-      push({ kind: 'bot', text: `I couldn't send your request right now. Please try again in a moment, or call us at ${PHONE_LABEL}.` });
+      push({ kind: 'bot', text: T(`No pude enviar tu solicitud ahora. Inténtalo de nuevo en un momento o llámanos al ${PHONE_LABEL}.`, `I couldn't send your request right now. Please try again in a moment, or call us at ${PHONE_LABEL}.`) });
     }
   }, [push]);
 
@@ -183,7 +194,7 @@ export function Chat() {
   useEffect(() => chatBus.on((e) => {
     openChat();
     if (e.type === 'send') setTimeout(() => send(e.text), 120);
-    if (e.type === 'book' && !bookOpen.current) { push({ kind: 'me', text: 'I want to book a free call' }); showBooking(); }
+    if (e.type === 'book' && !bookOpen.current) { push({ kind: 'me', text: T('Quiero agendar una llamada gratis', 'I want to book a free call') }); showBooking(); }
   }), [openChat, send, push, showBooking]);
 
   useEffect(() => {
@@ -194,6 +205,7 @@ export function Chat() {
   /* ---- voice notes: record, transcribe with Groq, answer with Claude ---- */
   const startNote = async () => {
     if (!canRecord || recRef.current || busyRef.current) return;
+    unlockAudio();
     try {
       const r = await record({ maxMs: 120_000 });
       recRef.current = r; setRecSecs(0);
@@ -217,7 +229,7 @@ export function Chat() {
     try {
       await voiceTurn({ audio: blob, history: hist.current, mode: 'note', voice: ASSISTANT_VOICE }, (e) => {
         got = true;
-        if (e.type === 'heard' && e.text) { heard = e.text; patch(id, { text: heard }); hist.current.push({ role: 'user', content: heard }); setFace('think'); }
+        if (e.type === 'heard' && e.text) { heard = e.text; act('voice', `Envió una nota de voz: "${heard.slice(0, 140)}"`); patch(id, { text: heard }); hist.current.push({ role: 'user', content: heard }); setFace('think'); }
         else if (e.type === 'reply' && e.text) {
           answered = true;
           replyId = push({ kind: 'botvoice', text: e.text, live: true });
@@ -231,14 +243,14 @@ export function Chat() {
     if (answered) {
       await q.ended;
       patch(replyId, { url: q.url(), live: false });
-      setChips(AFTER);
+      setChips(AFTER());
     } else if (heard) {
       hist.current.pop(); // the spoken answer failed: answer in text instead
       await reply(heard);
     } else {
       let text = '';
       if (!got) { try { text = await transcribe(blob); } catch { /* below */ } }
-      if (text) { patch(id, { text }); await reply(text); }
+      if (text) { patch(id, { text }); act('voice', `Envió una nota de voz: "${text.slice(0, 140)}"`); await reply(text); }
       else {
         patch(id, { failed: true });
         push({ kind: 'bot', text: T('No pude escuchar bien tu audio. ¿Puedes intentarlo de nuevo o escribirme?', "I couldn't hear your voice note clearly. Could you try again, or type it?") });
@@ -257,6 +269,8 @@ export function Chat() {
     try {
       const u = new SpeechSynthesisUtterance(text);
       u.lang = isEs(text) ? 'es-ES' : 'en-US';
+      const female = speechSynthesis.getVoices().find((v) => v.lang.startsWith(u.lang.slice(0, 2)) && /female|mujer|paulina|monica|helena|sabina|samantha|zira|aria|jenny|google español/i.test(v.name));
+      if (female) u.voice = female;
       u.onend = done; u.onerror = done;
       speechSynthesis.cancel(); speechSynthesis.speak(u);
       setTimeout(done, 15000);
@@ -266,7 +280,7 @@ export function Chat() {
      'unheard' when nothing understandable was said, 'failed' when the voice service could not be reached. */
   const callTurn = async (opts: { audio?: Blob; say?: string }): Promise<'spoken' | 'unheard' | 'failed'> => {
     const q = new AudioQueue(); audioRef.current = q;
-    q.onStart = () => { setFace('talk'); setCall((c) => ({ ...c, cls: 'speaking', label: 'Maval Assistant' })); };
+    q.onStart = () => { setFace('talk'); setCall((c) => ({ ...c, cls: 'speaking', label: T('Asistente de Maval', 'Maval Assistant') })); };
     let got = false, heardSomething = !!opts.say, text = opts.say ?? '';
     try {
       await voiceTurn({ ...opts, history: hist.current, mode: 'call', voice: ASSISTANT_VOICE }, (e) => {
@@ -275,6 +289,7 @@ export function Chat() {
         if (e.type === 'heard' && e.text) {
           heardSomething = true;
           push({ kind: 'me', text: e.text }); hist.current.push({ role: 'user', content: e.text });
+          act('callsay', `Dijo en la llamada: "${e.text.slice(0, 140)}"`);
           setCall((c) => ({ ...c, said: e.text }));
         } else if (e.type === 'reply' && e.text) {
           text = e.text;
@@ -288,7 +303,7 @@ export function Chat() {
     if (!callOn.current) { q.stop(); return 'spoken'; }
     if (q.hasAudio) { await q.ended; if (audioRef.current === q) audioRef.current = null; setFace('idle'); return 'spoken'; }
     if (audioRef.current === q) audioRef.current = null;
-    if (text) { setCall((c) => ({ ...c, cls: 'speaking', label: 'Maval Assistant' })); await speak(text); return 'spoken'; }
+    if (text) { setCall((c) => ({ ...c, cls: 'speaking', label: T('Asistente de Maval', 'Maval Assistant') })); await speak(text); return 'spoken'; }
     return !got ? 'failed' : heardSomething ? 'failed' : 'unheard';
   };
 
@@ -322,34 +337,40 @@ export function Chat() {
   const respond = async (q: string) => {
     if (!callOn.current || !q.trim()) return;
     push({ kind: 'me', text: q }); hist.current.push({ role: 'user', content: q });
+    act('callsay', `Dijo en la llamada: "${q.slice(0, 140)}"`);
     setCall((c) => ({ ...c, cls: '', label: T('Pensando…', 'Thinking…'), said: q })); setFace('think');
     const a = await ask(q, true);
     if (!callOn.current) return;
     push({ kind: 'bot', text: a }); hist.current.push({ role: 'assistant', content: a });
-    setCall((c) => ({ ...c, cls: 'speaking', label: 'Maval Assistant' }));
+    setCall((c) => ({ ...c, cls: 'speaking', label: T('Asistente de Maval', 'Maval Assistant') }));
     await speak(a);
     listen();
   };
   const startCall = async () => {
     if (callOn.current) return;
-    openChat(); callOn.current = true;
+    unlockAudio();
+    openChat(); callOn.current = true; callStart.current = Date.now();
+    act('call', 'Empezó una llamada de voz con la asistente');
     setCall({ on: true, cls: 'ring', label: T('Llamando a Maval Assistant…', 'Calling Maval Assistant…'), said: '', hint: '', typed: !canRecord });
-    push({ kind: 'sys', text: 'Voice call started' });
+    push({ kind: 'sys', text: T('Llamada de voz iniciada', 'Voice call started') });
     // The greeting is requested at once; the ringing shows until its first words arrive.
-    const greet = T('Hola, soy el asistente de Maval. ¿En qué te puedo ayudar con tu proyecto?', "Hi, this is Maval's assistant. How can I help with your project today?");
+    const greet = T('Hola, soy la asistente de Maval. ¿En qué te puedo ayudar con tu proyecto?', "Hi, this is Maval's assistant. How can I help with your project today?");
     if ((await callTurn({ say: greet })) !== 'spoken' && callOn.current) await speak(greet);
     listen();
   };
   const endCall = useCallback(() => {
     if (!callOn.current) return;
     callOn.current = false;
+    const secs = Math.round((Date.now() - callStart.current) / 1000);
+    act('call', `Terminó la llamada (duró ${secs >= 60 ? `${Math.floor(secs / 60)} min ${secs % 60} s` : `${secs} s`})`);
     try { speechSynthesis.cancel(); } catch { /* ignore */ }
     recRef.current?.cancel(); recRef.current = null;
     audioRef.current?.stop(); audioRef.current = null;
     setCall({ on: false, cls: '', label: '', said: '', hint: '', typed: !canRecord }); setFace('idle'); setLevel(0);
-    push({ kind: 'sys', text: 'Call ended' });
+    push({ kind: 'sys', text: T('Llamada terminada', 'Call ended') });
   }, [push]);
   const talk = () => {
+    unlockAudio();
     if (recRef.current) { recRef.current.stop(); return; }
     if (call.cls === 'speaking') { audioRef.current?.stop(); try { speechSynthesis.cancel(); } catch { /* ignore */ } return; } // interrupt: the mic opens next
     listen();
@@ -370,23 +391,23 @@ export function Chat() {
     <>
       {tease && !open && (
         <div className="tease" onClick={openChat}>
-          <b>Hi! I'm Maval's assistant.</b>Questions about your project? I can also book you a free call.
-          <button className="x" aria-label="Dismiss" onClick={(e) => { e.stopPropagation(); setTease(false); }}><Close width={16} height={16} /></button>
+          <b>{T('¡Hola! Soy la asistente de Maval.', "Hi! I'm Maval's assistant.")}</b>{T('¿Preguntas sobre tu proyecto? También te puedo agendar una llamada gratis.', 'Questions about your project? I can also book you a free call.')}
+          <button className="x" aria-label={T('Cerrar', 'Dismiss')} onClick={(e) => { e.stopPropagation(); setTease(false); }}><Close width={16} height={16} /></button>
         </div>
       )}
       {!open && (
-        <button className="launch" onClick={openChat} aria-label="Open chat with Maval assistant">
+        <button className="launch" onClick={openChat} aria-label={T('Abrir el chat con la asistente de Maval', 'Open chat with Maval assistant')}>
           <BotAvatar state={face} /><span className="bd" />
         </button>
       )}
       {open && (
-        <div className={`chat${min ? ' min' : ''}`} role="dialog" aria-label="Maval assistant">
+        <div className={`chat${min ? ' min' : ''}`} role="dialog" aria-label={T('Asistente de Maval', 'Maval assistant')}>
           <div className="ch-head" onClick={(e) => { if (min && !(e.target as HTMLElement).closest('button')) setMin(false); }}>
             <span className="ch-av"><BotAvatar state={call.on ? 'idle' : face} /></span>
-            <span className="ch-name"><b>Maval Assistant</b><span>{busy ? 'Typing…' : 'Online · replies instantly'}</span></span>
-            <button className="ib" onClick={(e) => { e.stopPropagation(); startCall(); }} aria-label="Start a voice call"><Phone /></button>
-            <button className="ib" onClick={(e) => { e.stopPropagation(); setMin((m) => !m); }} aria-label={min ? 'Expand chat' : 'Minimize chat'}><Minus /></button>
-            <button className="ib" onClick={(e) => { e.stopPropagation(); close(); }} aria-label="Close chat"><Close /></button>
+            <span className="ch-name"><b>{T('Asistente de Maval', 'Maval Assistant')}</b><span>{busy ? T('Escribiendo…', 'Typing…') : T('En línea · responde al instante', 'Online · replies instantly')}</span></span>
+            <button className="ib" onClick={(e) => { e.stopPropagation(); startCall(); }} aria-label={T('Iniciar una llamada de voz', 'Start a voice call')}><Phone /></button>
+            <button className="ib" onClick={(e) => { e.stopPropagation(); setMin((m) => !m); }} aria-label={min ? T('Expandir chat', 'Expand chat') : T('Minimizar chat', 'Minimize chat')}><Minus /></button>
+            <button className="ib" onClick={(e) => { e.stopPropagation(); close(); }} aria-label={T('Cerrar chat', 'Close chat')}><Close /></button>
           </div>
           <div className="msgs" ref={msgsRef} aria-live="polite">
             {items.map((it) => it.kind === 'book'
@@ -402,12 +423,12 @@ export function Chat() {
                     <span className="tr">{it.failed ? T('No se pudo transcribir', 'Could not transcribe') : it.text ?? T('Transcribiendo…', 'Transcribing…')}</span>
                   </div>
                 : <div key={it.id} className={`m ${it.kind}`}>{it.text}</div>)}
-            {busy && <div className="m bot"><span className="typing" aria-label="Typing"><i /><i /><i /></span></div>}
+            {busy && <div className="m bot"><span className="typing" aria-label={T('Escribiendo', 'Typing')}><i /><i /><i /></span></div>}
           </div>
           <div className="chips">
             {chips.map((c) => (
               <button key={c} className="chip" type="button" onClick={() => {
-                if (c === 'Book a free call') { push({ kind: 'me', text: c }); showBooking(); } else send(c);
+                if (c === BOOK_CHIP()) { push({ kind: 'me', text: c }); act('click', 'Pidió agendar una llamada desde el chat'); showBooking(); } else send(c);
               }}>{c}</button>
             ))}
           </div>
@@ -419,12 +440,12 @@ export function Chat() {
             </div>
           ) : (
             <form className="comp" onSubmit={(e) => { e.preventDefault(); const v = input.trim(); if (!v || busy) return; setInput(''); send(v); }}>
-              <textarea ref={inputRef} rows={1} value={input} placeholder="Write a message…" aria-label="Message" maxLength={1500}
+              <textarea ref={inputRef} rows={1} value={input} placeholder={T('Escribe un mensaje…', 'Write a message…')} aria-label={T('Mensaje', 'Message')} maxLength={1500}
                 onChange={(e) => { setInput(e.target.value); e.target.style.height = 'auto'; e.target.style.height = Math.min(110, e.target.scrollHeight) + 'px'; }}
                 onKeyDown={(e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); e.currentTarget.form?.requestSubmit(); } }} />
               {canRecord && !input.trim()
                 ? <button type="button" className="ib send" onClick={startNote} disabled={busy || call.on} aria-label={T('Grabar nota de voz', 'Record a voice note')}><Mic /></button>
-                : <button type="submit" className="ib send" aria-label="Send"><Send /></button>}
+                : <button type="submit" className="ib send" aria-label={T('Enviar', 'Send')}><Send /></button>}
             </form>
           )}
           {call.on && (
@@ -435,7 +456,7 @@ export function Chat() {
               {call.typed && <CallForm onSay={respond} />}
               <div className="ctl">
                 {canRecord && <button className={`talk${call.cls === 'listening' ? ' on' : ''}`} onClick={talk} aria-label={call.cls === 'listening' ? T('Terminar de hablar', 'Done talking') : T('Hablar', 'Talk')}><Mic /></button>}
-                <button className="end" onClick={endCall} aria-label="End call"><PhoneOff /></button>
+                <button className="end" onClick={endCall} aria-label={T('Colgar', 'End call')}><PhoneOff /></button>
               </div>
               <p className="hint">{call.hint}</p>
             </div>
@@ -447,11 +468,12 @@ export function Chat() {
 }
 
 function CallForm({ onSay }: { onSay: (s: string) => void }) {
+  useLang();
   const [v, setV] = useState('');
   return (
     <form onSubmit={(e) => { e.preventDefault(); if (v.trim()) { onSay(v.trim()); setV(''); } }}>
-      <input value={v} onChange={(e) => setV(e.target.value)} placeholder="Type what you'd say…" aria-label="What you would say" />
-      <button>Say</button>
+      <input value={v} onChange={(e) => setV(e.target.value)} placeholder={T('Escribe lo que dirías…', "Type what you'd say…")} aria-label={T('Lo que dirías', 'What you would say')} />
+      <button>{T('Decir', 'Say')}</button>
     </form>
   );
 }

@@ -5,6 +5,7 @@ import { Projects } from './components/Projects';
 import { Chat } from './components/Chat';
 import { Board, Checklist, Contact, Footer, Nav, Services, Testimonials, Ticker } from './components/Sections';
 import { reducedMotion, store } from './lib/store';
+import { startTracking } from './lib/track';
 
 /* Page-wide particle dust: one small tile drawn once per theme. */
 function dustTile(dark: boolean) {
@@ -27,6 +28,8 @@ export default function App() {
   useEffect(() => {
     root.style.setProperty('--dust-img', dustTile(dark));
   }, [dark, root]);
+
+  useEffect(() => { startTracking(); }, []);
 
   const toggle = (e: React.MouseEvent) => {
     const next = dark ? 'light' : 'dark';

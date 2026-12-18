@@ -1,7 +1,7 @@
 /*
  * The assistant's face: a low-poly 3D robot head (icosphere + amber ear pods + antenna) rendered on canvas 2D.
  * It follows the pointer, blinks, smiles when idle and animates its mouth while it talks.
- * All mounted views share one ~30 fps loop that sleeps when nothing is visible or the tab is hidden.
+ * All mounted views share one loop at the screen's refresh rate that sleeps when nothing is visible or the tab is hidden.
  */
 type V3 = [number, number, number];
 type RGB = [number, number, number];
@@ -69,7 +69,7 @@ const L = (() => { const v = [-0.45, -0.7, -0.6], l = Math.hypot(...v); return v
 
 interface View { cv: HTMLCanvasElement; g: CanvasRenderingContext2D; size: number; state: BotState; level: number; seed: number }
 const views = new Set<View>();
-let px = innerWidth / 2, py = innerHeight / 3, running = false, lastDraw = 0;
+let px = innerWidth / 2, py = innerHeight / 3, running = false;
 const t0 = performance.now();
 
 addEventListener('pointermove', (e) => { px = e.clientX; py = e.clientY; }, { passive: true });
@@ -176,14 +176,11 @@ function draw(v: View, now: number) {
 
 function loop(now: number) {
   let anyVisible = false;
-  if (now - lastDraw > 32) {
-    lastDraw = now;
-    for (const v of views) {
-      if (!v.cv.isConnected || v.cv.offsetParent === null) continue;
-      anyVisible = true;
-      draw(v, now);
-    }
-  } else anyVisible = true;
+  for (const v of views) {
+    if (!v.cv.isConnected || v.cv.offsetParent === null) continue;
+    anyVisible = true;
+    draw(v, now);
+  }
   if (anyVisible && !document.hidden && views.size) requestAnimationFrame(loop);
   else running = false;
 }

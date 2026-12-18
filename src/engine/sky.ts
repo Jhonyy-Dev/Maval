@@ -3,6 +3,7 @@
  * Plain canvas 2D, no libraries. The loop pauses when the hero is off screen or the tab is hidden.
  */
 import { store, reducedMotion } from '../lib/store';
+import { Points, STRIDE } from './points';
 
 export interface SkyCallbacks {
   onHud(h: { score: number; wave: number; hp: number }): void;
@@ -101,6 +102,13 @@ export class Sky {
   private pts = new Float32Array(0); private n = 0;
   private sx = new Float32Array(0); private sy = new Float32Array(0); private sb = new Uint8Array(0);
   private stars: HTMLCanvasElement | null = null;
+  private bg: HTMLCanvasElement | null = null;
+  /* GPU layer under the 2D canvas for the particle galaxy (2D fallback when WebGL is missing) */
+  private glcv: HTMLCanvasElement | null = null; private pg: Points | null = null; private gbuf = new Float32Array(0);
+  /* bucket sort of the particles by brightness, so each colour is filled in one pass */
+  private order = new Uint32Array(0); private bpos = new Uint32Array(ALEVELS * 4 + 1);
+  /* adaptive quality: resolution and particle count drop if this device cannot keep up */
+  private dprCap = 1.5; private quality = 1; private slowT = 0; private sampleT = 0; private frames = 0;
   private twinkles: { x: number; y: number; p: number; r: number }[] = [];
   private glowW = glowSprite('255,236,200'); private glowA = glowSprite('255,178,36');
   private sry = 0; private srx = 0;
@@ -122,6 +130,11 @@ export class Sky {
     private readout: { hdg: HTMLElement | null; alt: HTMLElement | null },
   ) {
     this.g = cv.getContext('2d')!;
+    const gc = document.createElement('canvas');
+    gc.className = 'sky gl'; gc.setAttribute('aria-hidden', 'true');
+    cv.parentElement?.insertBefore(gc, cv);
+    this.pg = Points.create(gc);
+    if (this.pg) this.glcv = gc; else gc.remove();
     this.ro = new ResizeObserver(() => { this.fit(); if (!this.running) this.frame(performance.now()); });
     this.ro.observe(hero);
     this.io = new IntersectionObserver((es) => { this.vis = es[0].isIntersecting; if (this.vis) this.kick(); }, { threshold: 0.02 });
@@ -137,6 +150,7 @@ export class Sky {
     this.running = false;
     this.ro.disconnect(); this.io.disconnect();
     this.cleanup.forEach((f) => f());
+    this.glcv?.remove();
   }
 
   setDark(d: boolean) {
@@ -192,8 +206,9 @@ export class Sky {
     const w = r.width, h = r.height;
     const changed = Math.abs(w - this.W) > 1 || Math.abs(h - this.H) > 1;
     this.W = w; this.H = h;
-    this.dpr = Math.min(1.75, devicePixelRatio || 1);
+    this.dpr = Math.min(this.dprCap, devicePixelRatio || 1);
     this.cv.width = Math.round(w * this.dpr); this.cv.height = Math.round(h * this.dpr);
+    if (this.glcv) { this.glcv.width = this.cv.width; this.glcv.height = this.cv.height; }
     this.S = Math.max(0.55, Math.min(1.25, Math.min(w / 1300, h / 760)));
     if (changed || !this.n) this.buildParticles();
     this.buildStars();
@@ -201,7 +216,7 @@ export class Sky {
 
   private buildParticles() {
     const mobile = this.W < 760;
-    const k = mobile ? 0.5 : 1;
+    const k = (mobile ? 0.5 : 1) * this.quality;
     const out: number[] = [];
     const add = (x: number, y: number, z: number, a: number, size: number, tint: number) => out.push(x, y, z, a, size, tint, Math.random() * 6.28);
     const line = (a: [number, number], b: [number, number], z: number, spacing: number, sigma: number, alpha: number, tintP: number, size = 1) => {
@@ -242,7 +257,7 @@ export class Sky {
     for (let i = 0; i < 360 * k; i++) add(gauss() * 0.05, -0.01 + gauss() * 0.05, gauss() * 0.04, 1, Math.random() < 0.2 ? 1.6 : 1, 0);
     this.pts = Float32Array.from(out);
     this.n = out.length / 7;
-    this.sx = new Float32Array(this.n); this.sy = new Float32Array(this.n); this.sb = new Uint8Array(this.n);
+    this.sx = new Float32Array(this.n); this.sy = new Float32Array(this.n); this.sb = new Uint8Array(this.n); this.order = new Uint32Array(this.n); this.gbuf = new Float32Array(this.n * STRIDE);
   }
 
   private buildStars() {
@@ -266,6 +281,21 @@ export class Sky {
       }
     }
     this.stars = c;
+    // Background colour and vignette, drawn once instead of every frame.
+    const b = this.bg ?? document.createElement('canvas');
+    b.width = Math.round(this.W * this.dpr); b.height = Math.round(this.H * this.dpr);
+    const bg = b.getContext('2d')!;
+    bg.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
+    bg.fillStyle = this.dark ? '#050506' : '#F3F2EE';
+    bg.fillRect(0, 0, this.W, this.H);
+    const vg = bg.createRadialGradient(this.W * 0.7, this.H * 0.45, 0, this.W * 0.7, this.H * 0.45, Math.max(this.W, this.H) * 0.8);
+    vg.addColorStop(0, this.dark ? 'rgba(40,32,20,.35)' : 'rgba(255,255,255,.6)');
+    vg.addColorStop(1, 'rgba(0,0,0,0)');
+    bg.fillStyle = vg; bg.fillRect(0, 0, this.W, this.H);
+    this.bg = b;
+    if (this.glcv) {
+      this.glcv.style.background = `radial-gradient(circle ${Math.round(Math.max(this.W, this.H) * 0.8)}px at ${Math.round(this.W * 0.7)}px ${Math.round(this.H * 0.45)}px, ${this.dark ? 'rgba(40,32,20,.35)' : 'rgba(255,255,255,.6)'}, rgba(0,0,0,0)), ${this.dark ? '#050506' : '#F3F2EE'}`;
+    }
     this.twinkles = Array.from({ length: this.W < 760 ? 18 : 40 }, () => ({ x: Math.random(), y: Math.random(), p: Math.random() * 6.28, r: rnd(1, 2.2) }));
   }
 
@@ -317,7 +347,9 @@ export class Sky {
   }
 
   private frame(ts: number) {
-    const dt = Math.min(0.033, Math.max(0, (ts - this.last) / 1000)); this.last = ts;
+    const raw = (ts - this.last) / 1000;
+    const dt = Math.min(0.033, Math.max(0, raw)); this.last = ts;
+    this.adapt(raw);
     this.pmx += (this.mx - this.pmx) * 0.08; this.pmy += (this.my - this.pmy) * 0.08;
     this.update(dt);
     this.draw();
@@ -327,6 +359,22 @@ export class Sky {
       if (this.readout.alt) this.readout.alt.textContent = Math.round(3200 + (this.H / 2 - this.P.y) * 4).toLocaleString('en-US');
     }
   }
+
+  /* Every 2 s of animation: if frames took longer than ~24 ms on average (under ~40 fps),
+     lower the canvas resolution, then the particle count. Never goes back up, so it cannot flicker. */
+  private adapt(raw: number) {
+    if (raw <= 0 || raw > 0.25 || document.hidden) return;
+    this.sampleT += raw; this.frames++;
+    if (raw > 0.024) this.slowT += raw;
+    if (this.sampleT < 2) return;
+    const slow = this.slowT / this.sampleT > 0.5;
+    this.sampleT = 0; this.slowT = 0; this.frames = 0;
+    if (!slow) return;
+    if (this.dprCap > 1 && (devicePixelRatio || 1) > 1) { this.dprCap = Math.max(1, this.dprCap - 0.25); this.fit(); }
+    else if (this.quality > 0.5) { this.quality -= 0.25; this.buildParticles(); }
+  }
+
+  private gpu() { return !!this.pg && !this.pg.lost; }
 
   private shoot() {
     const S = this.S, P = this.P;
@@ -441,7 +489,8 @@ export class Sky {
     const tr = 0.35 * Math.sin(this.t * 0.25) + (this.over && !playing ? (this.pmx / W - 0.5) * 0.9 : 0) + this.scrollK * 1.4;
     const tx = 0.12 * Math.sin(this.t * 0.31) + (this.over && !playing ? (this.pmy / H - 0.5) * -0.5 : 0);
     this.sry += (tr - this.sry) * 0.05; this.srx += (tx - this.srx) * 0.05;
-    if (alpha <= 0.01) return;
+    const gpu = this.gpu();
+    if (alpha <= 0.01) { if (gpu) this.pg!.clear(); return; }
     const cyR = Math.cos(this.sry), syR = Math.sin(this.sry), cxR = Math.cos(this.srx), sxR = Math.sin(this.srx);
     const pts = this.pts, n = this.n, sx = this.sx, sy = this.sy, sb = this.sb, t = this.t;
 
@@ -452,6 +501,27 @@ export class Sky {
       g.globalAlpha = 0.22 * alpha; g.drawImage(this.glowA, cx - R * 1.3, coreY - R * 1.3, R * 2.6, R * 2.6);
       g.globalAlpha = 0.42 * alpha; g.drawImage(this.glowW, cx - R * 0.42, coreY - R * 0.42, R * 0.84, R * 0.84);
       g.globalAlpha = 1;
+    }
+    const base = Math.max(0.8, R / 300);
+    if (gpu) {
+      // One pass: project every particle and hand the batch to the GPU.
+      const gb = this.gbuf, d = this.dark, amul = alpha * (d ? 0.95 : 0.7);
+      const wr = d ? 1 : 0.043, wg = d ? 0.98 : 0.043, wb = d ? 0.94 : 0.051, ar = d ? 1 : 0.78, ag = d ? 0.7 : 0.47, ab = d ? 0.14 : 0;
+      for (let i = 0; i < n; i++) {
+        const o = i * 7, q = i * STRIDE;
+        const x = pts[o], y = pts[o + 1], z = pts[o + 2];
+        const X = x * cyR + z * syR, Z0 = -x * syR + z * cyR;
+        const Y = y * cxR - Z0 * sxR, Z = y * sxR + Z0 * cxR;
+        const k = 3.6 / (3.6 + Z);
+        const tw = 0.78 + 0.22 * Math.sin(t * 1.4 + pts[o + 6]);
+        let a = pts[o + 3] * tw * (1 - Z * 0.9) + 0.08;
+        if (a < 0) a = 0; else if (a > 1) a = 1;
+        const tint = pts[o + 5];
+        gb[q] = cx + X * k * R; gb[q + 1] = cy + Y * k * R; gb[q + 2] = (pts[o + 4] > 1.3 ? 1.9 : 1.05) * base;
+        gb[q + 3] = tint ? ar : wr; gb[q + 4] = tint ? ag : wg; gb[q + 5] = tint ? ab : wb; gb[q + 6] = a * amul;
+      }
+      this.pg!.draw(gb, n, W, H, this.dpr, d);
+      return;
     }
     for (let i = 0; i < n; i++) {
       const o = i * 7;
@@ -468,15 +538,20 @@ export class Sky {
     }
     const white = this.dark ? '255,250,240' : '11,11,13';
     const amber = this.dark ? '255,178,36' : '200,120,0';
-    const base = Math.max(0.8, R / 300);
     g.globalCompositeOperation = this.dark ? 'lighter' : 'source-over';
-    for (let b = 0; b < ALEVELS * 4; b++) {
+    const NB = ALEVELS * 4, pos = this.bpos, order = this.order;
+    pos.fill(0);
+    for (let i = 0; i < n; i++) pos[sb[i] + 1]++;
+    for (let b = 1; b <= NB; b++) pos[b] += pos[b - 1];
+    const fillAt = pos.slice(0, NB);
+    for (let i = 0; i < n; i++) order[fillAt[sb[i]]++] = i;
+    for (let b = 0; b < NB; b++) {
       const lvl = b >> 2, tint = b & 2, bigP = b & 1;
-      const s = (bigP ? 1.9 : 1.05) * base;
+      const s = (bigP ? 1.9 : 1.05) * base, h = s / 2;
+      const from = pos[b], to = pos[b + 1];
+      if (from === to) continue;
       g.beginPath();
-      let any = false;
-      for (let i = 0; i < n; i++) if (sb[i] === b) { g.rect(sx[i] - s / 2, sy[i] - s / 2, s, s); any = true; }
-      if (!any) continue;
+      for (let j = from; j < to; j++) { const i = order[j]; g.rect(sx[i] - h, sy[i] - h, s, s); }
       const a = ((lvl + 1) / ALEVELS) * alpha * (this.dark ? 0.95 : 0.7);
       g.fillStyle = `rgba(${tint ? amber : white},${a})`;
       g.fill();
@@ -521,13 +596,12 @@ export class Sky {
     g.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
     g.globalCompositeOperation = 'source-over';
     if (this.shake > 0) g.translate(rnd(-6, 6) * S * this.shake * 2.5, rnd(-6, 6) * S * this.shake * 2.5);
-    g.fillStyle = dark ? '#050506' : '#F3F2EE';
-    g.fillRect(-20, -20, W + 40, H + 40);
-    // deep vignette so the copy stays readable
-    const vg = g.createRadialGradient(W * 0.7, H * 0.45, 0, W * 0.7, H * 0.45, Math.max(W, H) * 0.8);
-    vg.addColorStop(0, dark ? 'rgba(40,32,20,.35)' : 'rgba(255,255,255,.6)');
-    vg.addColorStop(1, 'rgba(0,0,0,0)');
-    g.fillStyle = vg; g.fillRect(0, 0, W, H);
+    if (this.gpu()) g.clearRect(-20, -20, W + 40, H + 40); // background is the CSS of the GPU layer below
+    else {
+      if (this.shake > 0 || !this.bg) { g.fillStyle = dark ? '#050506' : '#F3F2EE'; g.fillRect(-20, -20, W + 40, H + 40); }
+      // background colour + deep vignette (pre-rendered) so the copy stays readable
+      if (this.bg) g.drawImage(this.bg, 0, 0, W, H);
+    }
     if (this.stars) {
       const ox = -24 - ((this.pmx / Math.max(1, W)) - 0.5) * 20, oy = -24 - ((this.pmy / Math.max(1, H)) - 0.5) * 14;
       g.drawImage(this.stars, ox, oy - this.scrollK * 30, W + 48, H + 48);
