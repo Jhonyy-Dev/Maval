@@ -66,6 +66,9 @@ function send(t: 'start' | 'beat' | 'end') {
   fetch(URL_, { method: 'POST', body, headers: { 'Content-Type': 'text/plain' }, keepalive: true }).catch(() => {});
 }
 
+/** This visit's id ('' when not tracked), so a booking can be tied to it. */
+export const visitId = () => (on ? id : '');
+
 /** Records something the visitor did. `once` keys are recorded only the first time. */
 export function act(kind: string, detail?: string, once = false) {
   if (!on) return;

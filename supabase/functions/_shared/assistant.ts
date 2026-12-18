@@ -100,14 +100,23 @@ export async function listen(audio: File) {
 }
 
 export const isSpanish = (s: string) => /[áéíóúñ¿¡]|\b(hola|gracias|que|para|con|una|los|las|por|cómo|puedo|quiero|tu|su)\b/i.test(s);
+const ES_WORDS = /\b(el|la|los|las|un|una|de|del|y|que|en|es|son|por|para|con|sin|tu|tus|su|sus|te|nos|muy|claro|perfecto|bueno|hola|gracias|proyecto|página|web|cita|llamada|puedo|puedes|quieres|cuéntame|sí|no|más|también|equipo|negocio|hacemos|tienda)\b/gi;
+const EN_WORDS = /\b(the|a|an|of|and|that|in|is|are|for|with|without|your|you|we|our|very|sure|great|hello|hi|thanks|project|website|call|can|could|would|tell|yes|more|also|team|business|store)\b/gi;
+/** Language of a whole reply, so every sentence is read by the same voice. `hint` is the site language. */
+export function replyLang(text: string, hint?: string): "es-US" | "en-US" {
+  if (/[áéíóúñ¿¡]/i.test(text)) return "es-US";
+  const es = text.match(ES_WORDS)?.length ?? 0, en = text.match(EN_WORDS)?.length ?? 0;
+  if (es !== en) return es > en ? "es-US" : "en-US";
+  return hint === "es" ? "es-US" : "en-US";
+}
 const VOICES = new Set([
   "Charon", "Fenrir", "Orus", "Puck", "Achird", "Algenib", "Algieba", "Alnilam", "Enceladus", "Iapetus", "Rasalgethi", "Sadachbia", "Sadaltager", "Schedar", "Umbriel", "Zubenelgenubi",
   "Aoede", "Kore", "Leda", "Zephyr", "Achernar", "Autonoe", "Callirrhoe", "Despina", "Erinome", "Gacrux", "Laomedeia", "Pulcherrima", "Sulafat", "Vindemiatrix",
 ]);
 
 /** Text to speech with Google Chirp 3 HD. Returns MP3 bytes. */
-export async function speak(text: string, voice?: string) {
-  const lang = isSpanish(text) ? "es-US" : "en-US";
+export async function speak(text: string, voice?: string, language?: "es-US" | "en-US") {
+  const lang = language ?? replyLang(text);
   const v = voice && VOICES.has(voice) ? voice : (Deno.env.get("TTS_VOICE") ?? "Sulafat");
   const tries = [{ languageCode: lang, name: `${lang}-Chirp3-HD-${v}` }, { languageCode: lang, name: `${lang}-Chirp3-HD-${v}` }, { languageCode: lang }];
   let last = "";

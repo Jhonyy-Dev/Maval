@@ -3,7 +3,7 @@ import { BotAvatar } from './BotAvatar';
 import { Close, Mic, Minus, Phone, PhoneOff, Send } from './Icons';
 import { askAssistant, requestBooking, transcribe, voiceTurn, type ChatTurn } from '../lib/api';
 import { AudioQueue, unlockAudio } from '../lib/audioQueue';
-import { canRecord, record, type Recording } from '../lib/recorder';
+import { CallMic, canRecord, record, type Recording } from '../lib/recorder';
 import { chatBus } from '../lib/store';
 import { ASSISTANT_VOICE, BOOKING_SERVICES, BOOKING_SLOTS, PHONE_LABEL } from '../data/content';
 import type { BotState } from '../engine/bot';
@@ -261,14 +261,24 @@ export function Chat() {
     busyRef.current = false; setBusy(false);
   };
 
-  /* ---- voice call ---- */
+  /* ---- voice call: the mic stays open; talking over the assistant interrupts it ---- */
+  const micRef = useRef<CallMic | null>(null);
+  const turnRef = useRef<AbortController | null>(null);
+  const cut = useRef(false); // the visitor interrupted the current turn
+  const label = (cls: string, l: string, hint = '') => setCall((c) => ({ ...c, cls, label: l, hint }));
+  const SPEAKING = () => T('Asistente de Maval', 'Maval Assistant');
+  const CUT_HINT = () => T('Háblale cuando quieras: se calla y te escucha.', 'Talk anytime: she stops and listens.');
+
+  /* Browser voice, only when the realistic voice cannot be reached. */
   const speak = (text: string) => new Promise<void>((res) => {
     setCall((c) => ({ ...c, said: text })); setFace('talk');
-    const done = () => { setFace('idle'); res(); };
+    let over = false;
+    const done = () => { if (over) return; over = true; clearInterval(chk); setFace('idle'); res(); };
+    const chk = window.setInterval(() => { if (cut.current || !callOn.current) { try { speechSynthesis.cancel(); } catch { /* ignore */ } done(); } }, 100);
     if (!('speechSynthesis' in window)) { setTimeout(done, Math.min(6000, text.length * 55)); return; }
     try {
       const u = new SpeechSynthesisUtterance(text);
-      u.lang = isEs(text) ? 'es-ES' : 'en-US';
+      u.lang = isEs(text) || getLang() === 'es' ? 'es-US' : 'en-US';
       const female = speechSynthesis.getVoices().find((v) => v.lang.startsWith(u.lang.slice(0, 2)) && /female|mujer|paulina|monica|helena|sabina|samantha|zira|aria|jenny|google español/i.test(v.name));
       if (female) u.voice = female;
       u.onend = done; u.onerror = done;
@@ -276,15 +286,40 @@ export function Chat() {
       setTimeout(done, 15000);
     } catch { done(); }
   });
-  /* One spoken turn of the call with the realistic voice. 'spoken' when the assistant answered out loud,
-     'unheard' when nothing understandable was said, 'failed' when the voice service could not be reached. */
+
+  /* Stop the assistant at once because the visitor started talking. What they said before is kept:
+     the request is cancelled only once their words are back (see callTurn). */
+  const heardRef = useRef(true);
+  const interrupt = () => {
+    cut.current = true;
+    if (heardRef.current) turnRef.current?.abort();
+    audioRef.current?.stop();
+    try { speechSynthesis.cancel(); } catch { /* ignore */ }
+    setFace('listen');
+    label('listening', T('Te escucho…', 'Listening…'));
+  };
+
+  /* One turn with the realistic voice. 'spoken' when it answered out loud (or was interrupted), 'unheard' when
+     nothing understandable was said, 'failed' when the voice service could not be reached. */
   const callTurn = async (opts: { audio?: Blob; say?: string }): Promise<'spoken' | 'unheard' | 'failed'> => {
     const q = new AudioQueue(); audioRef.current = q;
-    q.onStart = () => { setFace('talk'); setCall((c) => ({ ...c, cls: 'speaking', label: T('Asistente de Maval', 'Maval Assistant') })); };
+    const ctl = new AbortController(); turnRef.current = ctl;
+    cut.current = false;
+    micRef.current?.watch(interrupt);
+    heardRef.current = !opts.audio;
+    const mic = micRef.current;
+    q.onStart = () => { if (!cut.current) { if (mic) mic.talking = true; setFace('talk'); label('speaking', SPEAKING(), CUT_HINT()); } };
     let got = false, heardSomething = !!opts.say, text = opts.say ?? '';
     try {
-      await voiceTurn({ ...opts, history: hist.current, mode: 'call', voice: ASSISTANT_VOICE }, (e) => {
+      await voiceTurn({ ...opts, history: hist.current, mode: 'call', voice: ASSISTANT_VOICE, signal: ctl.signal }, (e) => {
         if (!callOn.current) return;
+        if (e.type === 'heard') heardRef.current = true;
+        if (cut.current) {
+          // Interrupted while thinking: keep what they had said, drop the answer.
+          if (e.type === 'heard' && e.text) { push({ kind: 'me', text: e.text }); hist.current.push({ role: 'user', content: e.text }); act('callsay', `Dijo en la llamada: "${e.text.slice(0, 140)}"`); }
+          if (e.type === 'heard') ctl.abort();
+          return;
+        }
         got = true;
         if (e.type === 'heard' && e.text) {
           heardSomething = true;
@@ -298,42 +333,47 @@ export function Chat() {
           setCall((c) => ({ ...c, said: e.text }));
         } else if (e.type === 'audio') q.add(e.b64);
       });
-    } catch { /* below */ }
+    } catch { /* aborted or failed: below */ }
     q.close();
-    if (!callOn.current) { q.stop(); return 'spoken'; }
-    if (q.hasAudio) { await q.ended; if (audioRef.current === q) audioRef.current = null; setFace('idle'); return 'spoken'; }
-    if (audioRef.current === q) audioRef.current = null;
-    if (text) { setCall((c) => ({ ...c, cls: 'speaking', label: T('Asistente de Maval', 'Maval Assistant') })); await speak(text); return 'spoken'; }
+    const done = () => { if (mic) mic.talking = false; if (audioRef.current === q) audioRef.current = null; if (turnRef.current === ctl) turnRef.current = null; };
+    if (!callOn.current || cut.current) { q.stop(); done(); return 'spoken'; }
+    if (q.hasAudio) { await q.ended; done(); if (!cut.current) setFace('idle'); return 'spoken'; }
+    done();
+    if (text) { label('speaking', SPEAKING(), CUT_HINT()); if (mic) mic.talking = true; await speak(text); if (mic) mic.talking = false; return 'spoken'; }
     return !got ? 'failed' : heardSomething ? 'failed' : 'unheard';
   };
 
-  /* After the assistant speaks, the mic opens by itself and closes when the visitor stops talking. */
-  const listen = async () => {
-    if (!callOn.current || recRef.current) return;
-    if (!canRecord) { setCall((c) => ({ ...c, cls: '', label: T('Tu turno', 'Your turn'), typed: true, hint: T('Escribe lo que dirías y el asistente te responde en voz alta.', 'Type what you would say and the assistant answers out loud.') })); return; }
-    try { speechSynthesis.cancel(); } catch { /* ignore */ }
-    audioRef.current?.stop();
-    let r: Recording;
-    try { r = await record({ autoStop: true, maxMs: 30_000, onLevel }); }
-    catch { setCall((c) => ({ ...c, cls: '', label: T('Micrófono bloqueado', 'Microphone blocked'), typed: true, hint: T('Permite el micrófono o escribe lo que dirías.', 'Allow the microphone, or type what you would say.') })); return; }
-    if (!callOn.current) { r.cancel(); return; }
-    recRef.current = r;
-    setCall((c) => ({ ...c, cls: 'listening', label: T('Te escucho…', 'Listening…'), said: '', hint: T('Habla con naturalidad; cuando termines, te respondo.', "Just talk; I'll answer when you finish.") })); setFace('listen');
-    const blob = await r.done;
-    recRef.current = null; setLevel(0);
-    if (!callOn.current) return;
-    if (!blob) { setFace('idle'); setCall((c) => ({ ...c, cls: '', label: T('Toca el micrófono para hablar', 'Tap the mic to talk'), hint: '' })); return; }
-    setCall((c) => ({ ...c, cls: '', label: T('Pensando…', 'Thinking…'), hint: '' })); setFace('think');
-    const res = await callTurn({ audio: blob });
-    if (!callOn.current) return;
-    if (res === 'spoken') { listen(); return; }
-    if (res === 'unheard') { setCall((c) => ({ ...c, cls: '', label: T('No te escuché bien', "I didn't catch that"), hint: T('Toca el micrófono e inténtalo de nuevo, o escríbelo.', 'Tap the mic and try again, or type it.') })); setFace('idle'); return; }
-    let text = ''; // the voice service failed: transcribe and answer with the browser voice
-    try { text = await transcribe(blob); } catch { /* handled below */ }
-    if (!callOn.current) return;
-    if (!text) { setCall((c) => ({ ...c, label: T('No te escuché bien', "I didn't catch that"), typed: true, hint: T('Toca el micrófono e inténtalo de nuevo, o escríbelo.', 'Tap the mic and try again, or type it.') })); setFace('idle'); return; }
-    respond(text);
+  /* Listens for what the visitor says next, as long as the call lasts. */
+  const hear = async (): Promise<Blob | null> => {
+    const mic = micRef.current;
+    if (!mic) return null;
+    if (!cut.current) { setFace('listen'); setCall((c) => ({ ...c, cls: 'listening', label: T('Te escucho…', 'Listening…'), hint: T('Habla con naturalidad. Puedes interrumpirme cuando quieras.', 'Just talk. You can interrupt me anytime.') })); }
+    cut.current = false;
+    const blob = await mic.utterance();
+    setLevel(0);
+    return blob;
   };
+
+  /* The call's conversation: listen, answer, repeat. */
+  const loop = async () => {
+    while (callOn.current) {
+      const blob = await hear();
+      if (!callOn.current) return;
+      if (!blob) continue;
+      label('', T('Pensando…', 'Thinking…')); setFace('think');
+      const res = await callTurn({ audio: blob });
+      if (!callOn.current) return;
+      if (res === 'unheard') { label('', T('No te escuché bien, ¿me lo repites?', "I didn't catch that, could you say it again?")); continue; }
+      if (res === 'failed' && !cut.current) {
+        let text = ''; // the voice service failed: transcribe and answer with the browser voice
+        try { text = await transcribe(blob); } catch { /* handled below */ }
+        if (!callOn.current) return;
+        if (text) await respond(text);
+      }
+    }
+  };
+
+  /* Typed lines (no microphone) and the fallback when the voice service fails. */
   const respond = async (q: string) => {
     if (!callOn.current || !q.trim()) return;
     push({ kind: 'me', text: q }); hist.current.push({ role: 'user', content: q });
@@ -342,10 +382,15 @@ export function Chat() {
     const a = await ask(q, true);
     if (!callOn.current) return;
     push({ kind: 'bot', text: a }); hist.current.push({ role: 'assistant', content: a });
-    setCall((c) => ({ ...c, cls: 'speaking', label: T('Asistente de Maval', 'Maval Assistant') }));
+    cut.current = false;
+    micRef.current?.watch(interrupt);
+    label('speaking', SPEAKING(), CUT_HINT());
+    if (micRef.current) micRef.current.talking = true;
     await speak(a);
-    listen();
+    if (micRef.current) micRef.current.talking = false;
+    if (!micRef.current && callOn.current) label('', T('Tu turno', 'Your turn'), T('Escribe lo que dirías y te respondo en voz alta.', 'Type what you would say and I answer out loud.'));
   };
+
   const startCall = async () => {
     if (callOn.current) return;
     unlockAudio();
@@ -353,10 +398,15 @@ export function Chat() {
     act('call', 'Empezó una llamada de voz con la asistente');
     setCall({ on: true, cls: 'ring', label: T('Llamando a Maval Assistant…', 'Calling Maval Assistant…'), said: '', hint: '', typed: !canRecord });
     push({ kind: 'sys', text: T('Llamada de voz iniciada', 'Voice call started') });
-    // The greeting is requested at once; the ringing shows until its first words arrive.
+    if (canRecord) {
+      try { const m = await CallMic.open(); m.onLevel = onLevel; micRef.current = m; }
+      catch { setCall((c) => ({ ...c, typed: true, hint: T('Permite el micrófono para hablar, o escribe lo que dirías.', 'Allow the microphone to talk, or type what you would say.') })); }
+    }
+    if (!callOn.current) { micRef.current?.close(); micRef.current = null; return; }
     const greet = T('Hola, soy la asistente de Maval. ¿En qué te puedo ayudar con tu proyecto?', "Hi, this is Maval's assistant. How can I help with your project today?");
-    if ((await callTurn({ say: greet })) !== 'spoken' && callOn.current) await speak(greet);
-    listen();
+    if ((await callTurn({ say: greet })) === 'failed' && callOn.current) await speak(greet);
+    if (micRef.current) void loop();
+    else if (callOn.current) label('', T('Tu turno', 'Your turn'), T('Escribe lo que dirías y te respondo en voz alta.', 'Type what you would say and I answer out loud.'));
   };
   const endCall = useCallback(() => {
     if (!callOn.current) return;
@@ -364,17 +414,21 @@ export function Chat() {
     const secs = Math.round((Date.now() - callStart.current) / 1000);
     act('call', `Terminó la llamada (duró ${secs >= 60 ? `${Math.floor(secs / 60)} min ${secs % 60} s` : `${secs} s`})`);
     try { speechSynthesis.cancel(); } catch { /* ignore */ }
-    recRef.current?.cancel(); recRef.current = null;
+    turnRef.current?.abort(); turnRef.current = null;
+    micRef.current?.close(); micRef.current = null;
     audioRef.current?.stop(); audioRef.current = null;
     setCall({ on: false, cls: '', label: '', said: '', hint: '', typed: !canRecord }); setFace('idle'); setLevel(0);
     push({ kind: 'sys', text: T('Llamada terminada', 'Call ended') });
   }, [push]);
+  /* The mic button: while the assistant talks it interrupts; while you talk it sends what you said right away. */
   const talk = () => {
     unlockAudio();
-    if (recRef.current) { recRef.current.stop(); return; }
-    if (call.cls === 'speaking') { audioRef.current?.stop(); try { speechSynthesis.cancel(); } catch { /* ignore */ } return; } // interrupt: the mic opens next
-    listen();
+    const mic = micRef.current;
+    if (!mic) return;
+    if (call.cls === 'speaking' || call.label === T('Pensando…', 'Thinking…')) { mic.watch(null); interrupt(); return; }
+    if (mic.recording) mic.stopUtterance();
   };
+  useEffect(() => () => { micRef.current?.close(); }, []);
 
   useEffect(() => {
     const k = (e: KeyboardEvent) => {
@@ -455,7 +509,7 @@ export function Chat() {
               <div className="said">{call.said}</div>
               {call.typed && <CallForm onSay={respond} />}
               <div className="ctl">
-                {canRecord && <button className={`talk${call.cls === 'listening' ? ' on' : ''}`} onClick={talk} aria-label={call.cls === 'listening' ? T('Terminar de hablar', 'Done talking') : T('Hablar', 'Talk')}><Mic /></button>}
+                {canRecord && <button className={`talk${call.cls === 'listening' ? ' on' : ''}`} onClick={talk} aria-label={call.cls === 'listening' ? T('Ya terminé de hablar', "I'm done talking") : call.cls === 'speaking' ? T('Interrumpir a la asistente', 'Interrupt the assistant') : T('Micrófono abierto', 'Microphone on')}><Mic /></button>}
                 <button className="end" onClick={endCall} aria-label={T('Colgar', 'End call')}><PhoneOff /></button>
               </div>
               <p className="hint">{call.hint}</p>

@@ -7,6 +7,7 @@
 import { cors } from "../_shared/assistant.ts";
 
 const DB = `${Deno.env.get("SUPABASE_URL")}/rest/v1/visits`;
+const BOOKINGS = `${Deno.env.get("SUPABASE_URL")}/rest/v1/bookings`;
 const KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "";
 const FEED = Deno.env.get("VISITS_FEED_TOKEN") ?? "";
 const HDR = { apikey: KEY, Authorization: `Bearer ${KEY}`, "Content-Type": "application/json" };
@@ -126,6 +127,39 @@ function endText(v: Visit) {
   return lines.join("\n");
 }
 
+type Booking = { id: number; created_at: string; service: string; day: string; time: string; timezone: string | null; name: string; email: string; visit_id: string | null; lang: string | null };
+
+async function bookingTexts() {
+  const since = new Date(Date.now() - 48 * 3600_000).toISOString();
+  const r = await fetch(`${BOOKINGS}?select=*&notified=eq.false&created_at=gte.${since}&order=created_at.asc&limit=20`, { headers: HDR });
+  if (!r.ok) return [];
+  const list = await r.json() as Booking[];
+  const ids = list.map((b) => b.visit_id).filter((x): x is string => !!x && UUID.test(x));
+  const visits = new Map<string, Visit>();
+  if (ids.length) {
+    const v = await fetch(`${DB}?select=*&id=in.(${ids.join(",")})`, { headers: HDR });
+    if (v.ok) for (const x of await v.json() as Visit[]) visits.set(x.id, x);
+  }
+  return list.map((b) => {
+    const v = b.visit_id ? visits.get(b.visit_id) : undefined;
+    const lines = [
+      "📅 *¡Nueva cita solicitada en maval.tech!*",
+      `👤 Nombre: ${b.name}`,
+      `✉️ Correo: ${b.email}`,
+      `🛠️ Servicio: ${b.service}`,
+      `🗓️ Fecha: ${b.day} a las ${b.time} (hora de Nueva York)`,
+    ];
+    if (v) {
+      lines.push(`🌎 Desde: ${countryOf(v)}${place(v) ? ` · ${place(v)}` : ""}`);
+      if (v.local_time) lines.push(`🕐 Hora del cliente al pedirla: ${new Date(b.created_at).toLocaleString("es-ES", { timeZone: v.tz ?? "America/New_York", weekday: "long", day: "numeric", month: "long", hour: "numeric", minute: "2-digit" })}${v.tz ? ` (${v.tz})` : ""}`);
+      if (v.device) lines.push(`💻 ${v.device}`);
+    }
+    lines.push(`🗣️ Habla: ${b.lang === "es" ? "español" : b.lang === "en" ? "inglés" : "?"}`);
+    lines.push("👉 Escríbele para confirmar la cita y enviarle el enlace de la reunión.");
+    return { id: String(b.id), kind: "booking" as const, text: lines.join("\n") };
+  });
+}
+
 async function feed() {
   const since = new Date(Date.now() - 24 * 3600_000).toISOString();
   const r = await fetch(`${DB}?select=*&started_at=gte.${since}&or=(start_sent.eq.false,end_sent.eq.false)&order=started_at.asc&limit=50`, { headers: HDR });
@@ -137,7 +171,8 @@ async function feed() {
   const today = await fetch(`${DB}?select=id,started_at&started_at=gte.${midnight}&order=started_at.asc&limit=2000`, { headers: HDR });
   const order = new Map(((await today.json()) as { id: string }[]).map((x, i) => [x.id, i + 1]));
   const now = Date.now();
-  const messages: { id: string; kind: "start" | "end"; text: string }[] = [];
+  const messages: { id: string; kind: "start" | "end" | "booking"; text: string }[] = [];
+  messages.push(...await bookingTexts());
   for (const v of rows) {
     // A visit whose description has not arrived yet waits a minute for it.
     if (!v.start_sent && (v.device || now - Date.parse(v.started_at) > 60_000)) messages.push({ id: v.id, kind: "start", text: startText(v, order.get(v.id) ?? 0) });
@@ -148,7 +183,9 @@ async function feed() {
   return messages;
 }
 
-async function ack(body: { start?: unknown; end?: unknown }) {
+async function ack(body: { start?: unknown; end?: unknown; booking?: unknown }) {
+  const nums = Array.isArray(body.booking) ? body.booking.filter((i) => typeof i === "string" && /^\d{1,18}$/.test(i)).slice(0, 100) : [];
+  if (nums.length) await fetch(`${BOOKINGS}?id=in.(${nums.join(",")})`, { method: "PATCH", headers: { ...HDR, Prefer: "return=minimal" }, body: JSON.stringify({ notified: true }) });
   const ids = (x: unknown) => (Array.isArray(x) ? x.filter((i) => typeof i === "string" && UUID.test(i)).slice(0, 100) : []);
   for (const [col, list] of [["start_sent", ids(body.start)], ["end_sent", ids(body.end)]] as const) {
     if (!list.length) continue;

@@ -1,3 +1,5 @@
+import { visitId } from './track';
+import { getLang } from './i18n';
 /* Talks to Supabase over its REST endpoints with plain fetch (no 45 KB client library). */
 const URL_ = (import.meta.env.VITE_SUPABASE_URL as string | undefined)?.replace(/\/$/, '');
 const KEY = import.meta.env.VITE_SUPABASE_ANON_KEY as string | undefined;
@@ -49,7 +51,7 @@ export async function requestBooking(b: BookingRequest): Promise<void> {
   const r = await fetch(`${URL_}/rest/v1/bookings`, {
     method: 'POST',
     headers: headers({ Prefer: 'return=minimal' }),
-    body: JSON.stringify({ ...b, timezone: 'America/New_York' }),
+    body: JSON.stringify({ ...b, timezone: 'America/New_York', visit_id: visitId() || null, lang: getLang() }),
   });
   if (!r.ok) throw new Error(`booking ${r.status}`);
 }
@@ -99,7 +101,7 @@ export type VoiceEvent =
 
 /* One voice turn on the `voice` Edge Function: hear, think and speak, streamed back sentence by sentence. */
 export async function voiceTurn(
-  opts: { audio?: Blob; say?: string; history?: ChatTurn[]; mode: 'note' | 'call'; voice?: string },
+  opts: { audio?: Blob; say?: string; history?: ChatTurn[]; mode: 'note' | 'call'; voice?: string; signal?: AbortSignal },
   onEvent: (e: VoiceEvent) => void,
 ): Promise<void> {
   if (!backendReady) throw new Error('backend not configured');
@@ -112,10 +114,12 @@ export async function voiceTurn(
   form.append('history', JSON.stringify((opts.history ?? []).slice(-14)));
   form.append('mode', opts.mode);
   if (opts.voice) form.append('voice', opts.voice);
+  form.append('lang', getLang());
   const r = await fetch(`${URL_}/functions/v1/voice`, {
     method: 'POST',
     headers: { apikey: KEY ?? '', Authorization: `Bearer ${KEY ?? ''}` },
     body: form,
+    signal: opts.signal,
   });
   if (!r.ok || !r.body) throw new Error(`voice ${r.status}`);
   const reader = r.body.getReader(), dec = new TextDecoder();

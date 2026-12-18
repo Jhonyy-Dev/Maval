@@ -3,7 +3,7 @@
 //   {"type":"heard","text"}  {"type":"reply","text","booking"}  {"type":"audio","i","b64"}  {"type":"done"}  {"type":"error","stage"}
 // Form fields: audio (file, optional), say (text to speak as is, optional), history (JSON turns), mode ("note" | "call"), voice.
 // Deploy: supabase functions deploy voice
-import { cleanHistory, cors, groqReady, limited, listen, sentences, speak, SPOKEN, SYSTEM, think, ttsReady } from "../_shared/assistant.ts";
+import { cleanHistory, cors, groqReady, limited, listen, replyLang, sentences, speak, SPOKEN, SYSTEM, think, ttsReady } from "../_shared/assistant.ts";
 const MAX_BYTES = 4 * 1024 * 1024;
 
 Deno.serve(async (req) => {
@@ -20,6 +20,7 @@ Deno.serve(async (req) => {
   const say = String(form.get("say") ?? "").trim().slice(0, 400);
   const mode = form.get("mode") === "call" ? "call" : "note";
   const voice = String(form.get("voice") ?? "");
+  const siteLang = form.get("lang") === "es" ? "es" : "en";
   let history: unknown = [];
   try { history = JSON.parse(String(form.get("history") ?? "[]")); } catch { /* empty */ }
   if (audio instanceof File && audio.size > MAX_BYTES) return json({ error: "too_long" }, 413);
@@ -44,7 +45,8 @@ Deno.serve(async (req) => {
         }
         if (!text || !ttsReady) { if (!ttsReady) send({ type: "error", stage: "speak" }); return; }
         // Synthesize every sentence at once, send them in order as soon as each is ready.
-        const jobs = sentences(text).map((s) => { const p = speak(s, voice); p.catch(() => {}); return p; });
+        const lang = replyLang(text, siteLang);
+        const jobs = sentences(text).map((s) => { const p = speak(s, voice, lang); p.catch(() => {}); return p; });
         for (let i = 0; i < jobs.length; i++) {
           try { const a = await jobs[i]; send({ type: "audio", i, b64: a.b64, voice: a.voice }); }
           catch (e) { console.error(String(e)); send({ type: "error", stage: "speak" }); break; }
