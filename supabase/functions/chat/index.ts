@@ -40,11 +40,9 @@ Deno.serve(async (req) => {
   if (!msgs.length) return json({ error: "no_messages" }, 400);
 
   try {
-    const res = await client.beta.messages.create({
-      model: "claude-opus-5-5",
-      max_tokens: 4096,
-      betas: ["server-side-fallback-2026-07-01"],
-      fallbacks: "default",
+    const res = await client.messages.create({
+      model: "claude-haiku-5-5",
+      max_tokens: 2048,
       output_config: { effort: "low" },
       system: SYSTEM + (body.voice ? "\nThis is a live voice call: answer in at most two short spoken sentences." : ""),
       tools: [{
