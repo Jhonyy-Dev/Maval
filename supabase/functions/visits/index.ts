@@ -5,9 +5,11 @@
 // The browser cannot send headers with sendBeacon, so deploy with --no-verify-jwt. The table is only reachable
 // with the service role key, which Supabase gives this function; the feed needs the VISITS_FEED_TOKEN secret.
 import { cors } from "../_shared/assistant.ts";
+import { clean, clientIp, safeEqual, waSafe } from "../_shared/security.ts";
 
 const DB = `${Deno.env.get("SUPABASE_URL")}/rest/v1/visits`;
 const BOOKINGS = `${Deno.env.get("SUPABASE_URL")}/rest/v1/bookings`;
+const EVENTS = `${Deno.env.get("SUPABASE_URL")}/rest/v1/security_events`;
 const KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "";
 const FEED = Deno.env.get("VISITS_FEED_TOKEN") ?? "";
 const HDR = { apikey: KEY, Authorization: `Bearer ${KEY}`, "Content-Type": "application/json" };
@@ -21,10 +23,12 @@ type Visit = {
   id: string; started_at: string; last_seen: string; ended_at: string | null;
   country: string | null; region: string | null; city: string | null; tz: string | null; local_time: string | null;
   lang: string | null; site_lang: string | null; device: string | null; referrer: string | null; utm: string | null;
-  actions: Action[]; active_s: number; start_sent: boolean; end_sent: boolean;
+  actions: Action[]; active_s: number; start_sent: boolean; end_sent: boolean; ip: string | null;
 };
 
-const str = (v: unknown, max: number) => (typeof v === "string" ? v.slice(0, max) : null);
+const str = (v: unknown, max: number) => (typeof v === "string" ? clean(v, max) || null : null);
+/** Accepts the value only if it looks like what the site sends (anything else is dropped). */
+const only = (v: unknown, re: RegExp, max: number) => { const x = str(v, max); return x && re.test(x) ? x : null; };
 
 function cleanActions(raw: unknown): Action[] {
   if (!Array.isArray(raw)) return [];
@@ -32,13 +36,13 @@ function cleanActions(raw: unknown): Action[] {
     if (!a || typeof a !== "object") return [];
     const { s, k, d } = a as Record<string, unknown>;
     if (typeof k !== "string") return [];
-    return [{ s: Math.max(0, Math.min(86400, Number(s) || 0)), k: k.slice(0, 20), d: typeof d === "string" ? d.slice(0, 160) : undefined }];
+    if (!/^[a-z]{2,12}$/.test(k)) return [];
+    return [{ s: Math.max(0, Math.min(86400, Math.round(Number(s) || 0))), k, d: typeof d === "string" ? clean(d, 160) : undefined }];
   });
 }
 
-async function geo(req: Request) {
-  const ip = (req.headers.get("x-forwarded-for") ?? "").split(",")[0].trim();
-  if (!ip) return {};
+async function geo(ip: string) {
+  if (!ip || ip === "unknown") return {};
   try {
     const r = await fetch(`https://ipwho.is/${encodeURIComponent(ip)}?fields=success,country,country_code,region,city`, { signal: AbortSignal.timeout(2500) });
     const j = await r.json() as { success?: boolean; country?: string; country_code?: string; region?: string; city?: string };
@@ -65,10 +69,17 @@ async function track(req: Request) {
   if (t === "start") {
     // Only the visit's description: if an update or the close arrived first (the geo lookup takes a moment),
     // the row already exists and keeps its actions, time and end.
+    const ip = clientIp(req);
     const row = {
-      id, ...(await geo(req)),
-      tz: str(b.tz, 60), local_time: str(b.local, 80), lang: str(b.lang, 20), site_lang: str(b.siteLang, 4),
-      device: str(b.device, 80), screen: str(b.screen, 20), referrer: str(b.ref, 120), utm: str(b.utm, 60),
+      id, ip, ...(await geo(ip)),
+      tz: only(b.tz, /^[A-Za-z_]+(\/[A-Za-z0-9_+-]+){0,2}$/, 60),
+      local_time: only(b.local, /^[\p{L}\p{N} ,.:]+$/u, 80),
+      lang: only(b.lang, /^[a-zA-Z]{2,3}(-[a-zA-Z0-9]{2,8})*$/, 20),
+      site_lang: b.siteLang === "es" ? "es" : "en",
+      device: only(b.device, /^[\p{L} ·]+$/u, 80),
+      screen: only(b.screen, /^\d{2,5}x\d{2,5}$/, 20),
+      referrer: only(b.ref, /^[a-z0-9.-]+\.[a-z]{2,}$/i, 120),
+      utm: only(b.utm, /^[\w.-]{1,60}$/, 60),
     };
     const r = await fetch(DB, { method: "POST", headers: { ...HDR, Prefer: "resolution=merge-duplicates,return=minimal" }, body: JSON.stringify(row) });
     return r.ok ? 204 : 500;
@@ -99,10 +110,11 @@ function startText(v: Visit, n: number) {
   const lines = [
     `🟢 *Nuevo visitante en maval.tech*${n ? ` (#${n} de hoy)` : ""}`,
     `🌎 País: ${countryOf(v)}${place(v) ? ` · ${place(v)}` : ""}`,
+    `🔢 IP: ${v.ip ?? "desconocida"}`,
     `🕐 Hora del visitante: ${v.local_time ?? "desconocida"}${v.tz ? ` (${v.tz})` : ""}`,
     `💻 Dispositivo: ${v.device ?? "desconocido"}`,
     `🗣️ Idioma del navegador: ${v.lang ?? "?"} · web en ${v.site_lang === "es" ? "español" : "inglés"}`,
-    `↪️ Llegó desde: ${v.utm ? `${v.utm} (campaña)` : v.referrer ? v.referrer : "entró directo (escribió la dirección o un enlace guardado)"}`,
+    `↪️ Llegó desde: ${v.utm ? `${waSafe(v.utm, 60)} (campaña)` : v.referrer ? waSafe(v.referrer, 120) : "entró directo (escribió la dirección o un enlace guardado)"}`,
   ];
   return lines.join("\n");
 }
@@ -114,20 +126,20 @@ function endText(v: Visit) {
   const views = acts.filter((a) => a.k === "view").map((a) => a.d);
   const rest = acts.filter((a) => a.k !== "view");
   const lines = [
-    `🔴 *Se fue el visitante de ${countryOf(v)}*`,
+    `🔴 *Se fue el visitante de ${countryOf(v)}*${v.ip ? ` (IP ${v.ip})` : ""}`,
     `⏱️ Tiempo en la web: ${dur(total)}${v.active_s && Math.abs(v.active_s - total) > 5 ? ` (${dur(v.active_s)} con la página a la vista)` : ""}`,
   ];
   if (!views.length && !rest.length) lines.push("📋 Solo vio el inicio y se fue, sin interactuar.");
   else {
     lines.push("📋 *Lo que hizo:*");
-    if (views.length) lines.push(`👀 Secciones que vio: ${views.join(", ")}`);
-    for (const a of rest.slice(0, 40)) lines.push(`• ${clock(a.s)} ${a.d ?? a.k}`);
+    if (views.length) lines.push(`👀 Secciones que vio: ${views.map((x) => waSafe(x, 40)).join(", ")}`);
+    for (const a of rest.slice(0, 40)) lines.push(`• ${clock(a.s)} ${waSafe(a.d ?? a.k, 170)}`);
     if (rest.length > 40) lines.push(`• …y ${rest.length - 40} acciones más`);
   }
   return lines.join("\n");
 }
 
-type Booking = { id: number; created_at: string; service: string; day: string; time: string; timezone: string | null; name: string; email: string; visit_id: string | null; lang: string | null };
+type Booking = { id: number; created_at: string; service: string; day: string; time: string; timezone: string | null; name: string; email: string; visit_id: string | null; lang: string | null; ip: string | null };
 
 async function bookingTexts() {
   const since = new Date(Date.now() - 48 * 3600_000).toISOString();
@@ -144,20 +156,53 @@ async function bookingTexts() {
     const v = b.visit_id ? visits.get(b.visit_id) : undefined;
     const lines = [
       "📅 *¡Nueva cita solicitada en maval.tech!*",
-      `👤 Nombre: ${b.name}`,
-      `✉️ Correo: ${b.email}`,
-      `🛠️ Servicio: ${b.service}`,
-      `🗓️ Fecha: ${b.day} a las ${b.time} (hora de Nueva York)`,
+      `👤 Nombre: ${waSafe(b.name, 80)}`,
+      `✉️ Correo: ${clean(b.email, 120).replace(/[*_~`\s]/g, "")}`,
+      `🛠️ Servicio: ${waSafe(b.service, 60)}`,
+      `🗓️ Fecha: ${waSafe(b.day, 40)} a las ${waSafe(b.time, 20)} (hora de Nueva York)`,
+      `🔢 IP: ${b.ip ?? "desconocida"}`,
     ];
     if (v) {
       lines.push(`🌎 Desde: ${countryOf(v)}${place(v) ? ` · ${place(v)}` : ""}`);
       if (v.local_time) lines.push(`🕐 Hora del cliente al pedirla: ${new Date(b.created_at).toLocaleString("es-ES", { timeZone: v.tz ?? "America/New_York", weekday: "long", day: "numeric", month: "long", hour: "numeric", minute: "2-digit" })}${v.tz ? ` (${v.tz})` : ""}`);
-      if (v.device) lines.push(`💻 ${v.device}`);
+      if (v.device) lines.push(`💻 ${waSafe(v.device, 80)}`);
     }
     lines.push(`🗣️ Habla: ${b.lang === "es" ? "español" : b.lang === "en" ? "inglés" : "?"}`);
     lines.push("👉 Escríbele para confirmar la cita y enviarle el enlace de la reunión.");
     return { id: String(b.id), kind: "booking" as const, text: lines.join("\n") };
   });
+}
+
+type SecEvent = { id: number; at: string; ip: string | null; kind: string; detail: string | null; visit_id: string | null };
+const KIND: Record<string, string> = {
+  ai_attack: "Intentó manipular a la IA del chat (hackeo / inyección de instrucciones)",
+  ai_attack_voice: "Intentó manipular a la IA por voz (hackeo / inyección de instrucciones)",
+  comment_blocked: "Intentó publicar un comentario con enlaces o código (bloqueado)",
+  rate_comments: "Mandó demasiados comentarios seguidos (bloqueado)",
+  rate_bookings: "Mandó demasiadas citas seguidas (bloqueado)",
+};
+
+/** One alert per IP with everything it tried since the last alert. */
+async function alertTexts() {
+  const since = new Date(Date.now() - 48 * 3600_000).toISOString();
+  const r = await fetch(`${EVENTS}?select=*&notified=eq.false&at=gte.${since}&order=at.asc&limit=100`, { headers: HDR });
+  if (!r.ok) return [];
+  const byIp = new Map<string, SecEvent[]>();
+  for (const e of await r.json() as SecEvent[]) byIp.set(e.ip ?? "?", [...(byIp.get(e.ip ?? "?") ?? []), e]);
+  const out: { id: string; kind: "alert"; text: string }[] = [];
+  for (const [ip, list] of byIp) {
+    const g = await geo(ip);
+    const lines = [
+      "🚨 *Alerta de seguridad en maval.tech*",
+      `🔢 IP: ${ip}`,
+      `🌎 Desde: ${g.country ?? "desconocido"}${g.city ? ` · ${g.city}` : ""}`,
+      `⚠️ ${[...new Set(list.map((e) => KIND[e.kind] ?? e.kind))].join(" · ")}`,
+      ...list.slice(-4).filter((e) => e.detail).map((e) => `💬 "${waSafe(e.detail, 160)}"`),
+      `🛡️ Todo bloqueado, la web sigue segura.${list.length > 1 ? ` (${list.length} intentos)` : ""}`,
+    ];
+    out.push({ id: list.map((e) => e.id).join(","), kind: "alert", text: lines.join("\n") });
+  }
+  return out;
 }
 
 async function feed() {
@@ -171,7 +216,8 @@ async function feed() {
   const today = await fetch(`${DB}?select=id,started_at&started_at=gte.${midnight}&order=started_at.asc&limit=2000`, { headers: HDR });
   const order = new Map(((await today.json()) as { id: string }[]).map((x, i) => [x.id, i + 1]));
   const now = Date.now();
-  const messages: { id: string; kind: "start" | "end" | "booking"; text: string }[] = [];
+  const messages: { id: string; kind: "start" | "end" | "booking" | "alert"; text: string }[] = [];
+  messages.push(...await alertTexts());
   messages.push(...await bookingTexts());
   for (const v of rows) {
     // A visit whose description has not arrived yet waits a minute for it.
@@ -183,7 +229,9 @@ async function feed() {
   return messages;
 }
 
-async function ack(body: { start?: unknown; end?: unknown; booking?: unknown }) {
+async function ack(body: { start?: unknown; end?: unknown; booking?: unknown; alert?: unknown }) {
+  const evs = (Array.isArray(body.alert) ? body.alert : []).flatMap((x) => (typeof x === "string" ? x.split(",") : [])).filter((i) => /^\d{1,18}$/.test(i)).slice(0, 200);
+  if (evs.length) await fetch(`${EVENTS}?id=in.(${evs.join(",")})`, { method: "PATCH", headers: { ...HDR, Prefer: "return=minimal" }, body: JSON.stringify({ notified: true }) });
   const nums = Array.isArray(body.booking) ? body.booking.filter((i) => typeof i === "string" && /^\d{1,18}$/.test(i)).slice(0, 100) : [];
   if (nums.length) await fetch(`${BOOKINGS}?id=in.(${nums.join(",")})`, { method: "PATCH", headers: { ...HDR, Prefer: "return=minimal" }, body: JSON.stringify({ notified: true }) });
   const ids = (x: unknown) => (Array.isArray(x) ? x.filter((i) => typeof i === "string" && UUID.test(i)).slice(0, 100) : []);
@@ -195,7 +243,7 @@ async function ack(body: { start?: unknown; end?: unknown; booking?: unknown }) 
 
 const hits = new Map<string, number[]>();
 function limited(req: Request, max: number) {
-  const ip = (req.headers.get("x-forwarded-for") ?? "?").split(",")[0];
+  const ip = clientIp(req);
   const now = Date.now(), list = (hits.get(ip) ?? []).filter((t) => now - t < 600_000);
   list.push(now); hits.set(ip, list);
   if (hits.size > 5000) hits.clear();
@@ -210,7 +258,7 @@ Deno.serve(async (req) => {
   if (!KEY) return json({ error: "not_configured" }, 503);
 
   if (url.searchParams.has("feed") || url.searchParams.has("ack")) {
-    if (!FEED || req.headers.get("x-feed-token") !== FEED) return json({ error: "forbidden" }, 403);
+    if (!FEED || !safeEqual(req.headers.get("x-feed-token") ?? "", FEED)) return json({ error: "forbidden" }, 403);
     try {
       if (url.searchParams.has("ack")) { await ack(await req.json()); return json({ ok: true }); }
       return json({ messages: await feed() });

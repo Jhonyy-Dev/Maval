@@ -1,0 +1,14 @@
+# maval.tech security headers (2026-12-18). They also reach the subsites (/gasto-wsp, /inmigracion): this server
+# ignores env= exclusions, so only headers that cannot break a normal site are set here (no Permissions-Policy).
+<IfModule mod_headers.c>
+  Header always set X-Content-Type-Options "nosniff"
+  Header always set X-Frame-Options "SAMEORIGIN"
+  Header always set Referrer-Policy "strict-origin-when-cross-origin"
+  Header always set Strict-Transport-Security "max-age=31536000"
+  Header always unset X-Powered-By
+</IfModule>
+Options -Indexes
+# Never serve hidden or backup files
+<FilesMatch "(^\.(?!well-known)|\.(bak|old|orig|sql|log|env|ini|sh)$)">
+  Require all denied
+</FilesMatch>

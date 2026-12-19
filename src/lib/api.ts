@@ -33,8 +33,12 @@ export async function addComment(projectId: string, content: string): Promise<Co
     headers: headers({ Prefer: 'return=representation' }),
     body: JSON.stringify({ project_id: projectId, user_name: 'Usuario Anónimo', content }),
   });
-  if (!r.ok) throw new Error(`comment ${r.status}`);
+  if (!r.ok) {
+    const m = ((await r.json().catch(() => ({}))) as { message?: string }).message ?? '';
+    throw new Error(/links_not_allowed/.test(m) ? 'links' : /rate_limited/.test(m) ? 'rate' : `comment ${r.status}`);
+  }
   const rows = (await r.json()) as CommentRow[];
+  if (!rows[0]) throw new Error('blocked'); // the database refused it: links, code or too many in a row
   return rows[0];
 }
 
@@ -63,7 +67,14 @@ export interface ChatTurn {
 export interface ChatReply {
   text: string;
   booking: { service?: string } | null;
+  sig?: string;
 }
+
+/* The server signs every reply it gives; only signed replies count as history on the next request,
+   so nobody can slip invented "assistant" lines into the conversation. */
+const sigs = new Map<string, string>();
+const remember = (text?: string, sig?: string) => { if (text && sig) { sigs.set(text, sig); if (sigs.size > 60) sigs.delete(sigs.keys().next().value as string); } };
+const withSigs = (turns: ChatTurn[]) => turns.map((t) => (t.role === 'assistant' ? { ...t, sig: sigs.get(t.content) } : t));
 
 /* Calls the `chat` Edge Function (supabase/functions/chat). Throws when it is not deployed, so the widget can fall back. */
 export async function askAssistant(messages: ChatTurn[], voice: boolean): Promise<ChatReply> {
@@ -71,10 +82,12 @@ export async function askAssistant(messages: ChatTurn[], voice: boolean): Promis
   const r = await fetch(`${URL_}/functions/v1/chat`, {
     method: 'POST',
     headers: headers(),
-    body: JSON.stringify({ messages, voice }),
+    body: JSON.stringify({ messages: withSigs(messages), voice, lang: getLang(), visit: visitId() || undefined }),
   });
   if (!r.ok) throw new Error(`chat ${r.status}`);
-  return r.json();
+  const reply = (await r.json()) as ChatReply;
+  remember(reply.text, reply.sig);
+  return reply;
 }
 
 /* Sends a recorded voice note to the `transcribe` Edge Function (Groq Whisper) and returns the text. */
@@ -94,7 +107,7 @@ export async function transcribe(audio: Blob): Promise<string> {
 
 export type VoiceEvent =
   | { type: 'heard'; text: string }
-  | { type: 'reply'; text: string; booking: { service?: string } | null }
+  | { type: 'reply'; text: string; booking: { service?: string } | null; sig?: string }
   | { type: 'audio'; i: number; b64: string }
   | { type: 'error'; stage: 'listen' | 'think' | 'speak' }
   | { type: 'done' };
@@ -111,7 +124,8 @@ export async function voiceTurn(
     form.append('audio', opts.audio, `voice.${ext}`);
   }
   if (opts.say) form.append('say', opts.say);
-  form.append('history', JSON.stringify((opts.history ?? []).slice(-14)));
+  form.append('history', JSON.stringify(withSigs((opts.history ?? []).slice(-14))));
+  if (visitId()) form.append('visit', visitId());
   form.append('mode', opts.mode);
   if (opts.voice) form.append('voice', opts.voice);
   form.append('lang', getLang());
@@ -131,7 +145,7 @@ export async function voiceTurn(
     while ((nl = buf.indexOf('\n')) >= 0) {
       const line = buf.slice(0, nl).trim();
       buf = buf.slice(nl + 1);
-      if (line) onEvent(JSON.parse(line) as VoiceEvent);
+      if (line) { const e = JSON.parse(line) as VoiceEvent; if (e.type === 'reply') remember(e.text, e.sig); onEvent(e); }
     }
     if (done) break;
   }

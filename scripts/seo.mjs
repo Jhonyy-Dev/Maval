@@ -8,6 +8,7 @@ import { build } from 'esbuild';
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { createHash } from 'node:crypto';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
 const DIST = path.join(ROOT, 'dist');
@@ -146,10 +147,34 @@ const src = fs.readFileSync(path.join(DIST, 'index.html'), 'utf8');
 const between = /<!--seo:head-->[\s\S]*?<!--\/seo:head-->/;
 if (!between.test(src) || !src.includes('<div id="root"></div>')) throw new Error('index.html is missing the seo markers');
 
-const page = (l) => src
+/* Content-Security-Policy: the browser runs only this site's own scripts (plus the one inline theme script,
+   allowed by its exact hash) and talks only to this site and Supabase. Injected HTML or scripts would not run. */
+function csp(html) {
+  const supa = (fs.readFileSync(path.join(ROOT, '.env.local'), 'utf8').match(/VITE_SUPABASE_URL=(\S+)/) ?? [])[1]?.replace(/\/$/, '') ?? '';
+  const hashes = [...html.matchAll(/<script(?![^>]*\bsrc=)(?![^>]*application\/ld\+json)[^>]*>([\s\S]*?)<\/script>/g)]
+    .map((m) => `'sha256-${createHash('sha256').update(m[1]).digest('base64')}'`);
+  const policy = [
+    "default-src 'self'",
+    `script-src 'self' ${hashes.join(' ')}`,
+    "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+    "font-src 'self' https://fonts.gstatic.com",
+    "img-src 'self' data: blob:",
+    "media-src 'self' blob: data:",
+    `connect-src 'self' ${supa}`,
+    "worker-src 'self' blob:",
+    "object-src 'none'",
+    "frame-src 'none'",
+    "base-uri 'self'",
+    "form-action 'self'",
+    'upgrade-insecure-requests',
+  ].join('; ');
+  return html.replace('<meta charset="UTF-8" />', `<meta charset="UTF-8" />\n  <meta http-equiv="Content-Security-Policy" content="${policy}" />\n  <meta name="referrer" content="strict-origin-when-cross-origin" />`);
+}
+
+const page = (l) => csp(src
   .replace(/<html lang="[a-z]+"/, `<html lang="${l}"`)
   .replace(between, `<!--seo:head-->\n  ${head(l)}\n  <!--/seo:head-->`)
-  .replace('<div id="root"></div>', `<div id="root">${body(l)}</div>`);
+  .replace('<div id="root"></div>', `<div id="root">${body(l)}</div>`));
 
 fs.writeFileSync(path.join(DIST, 'index.html'), page('en'));
 fs.mkdirSync(path.join(DIST, 'es'), { recursive: true });

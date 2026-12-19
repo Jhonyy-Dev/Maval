@@ -103,12 +103,14 @@ function ProjectModal({ project, onClose }: { project: Project | null; onClose: 
     if (!v || !project || sending) return;
     setSending(true); setErr('');
     try {
-      const row = await addComment(project.id, v.slice(0, 1000));
+      const row = await addComment(project.id, v.slice(0, 500));
       setList((l) => [row, ...(l ?? [])]);
       act('comment', `Comentó en ${project.id}: "${v.slice(0, 120)}"`);
       setText('');
-    } catch {
-      setErr(t('The comment could not be posted. Please try again.', 'No se pudo publicar el comentario. Inténtalo de nuevo.'));
+    } catch (e) {
+      const why = (e as Error).message;
+      setErr(why === 'blocked' || why === 'links' ? t('Not posted: links, code and many comments in a row are not allowed.', 'No se publicó: no se permiten enlaces, código ni muchos comentarios seguidos.')
+        : t('The comment could not be posted. Please try again.', 'No se pudo publicar el comentario. Inténtalo de nuevo.'));
     } finally {
       setSending(false);
     }
@@ -130,7 +132,7 @@ function ProjectModal({ project, onClose }: { project: Project | null; onClose: 
             <p>{project.description[lang]}</p>
             <form className="cform" onSubmit={submit}>
               <PersonAvatar seed={me} size={44} />
-              <textarea value={text} onChange={(e) => setText(e.target.value)} placeholder={t('Add a comment...', 'Añade un comentario...')} aria-label={t('Add a comment', 'Añade un comentario')} maxLength={1000} />
+              <textarea value={text} onChange={(e) => setText(e.target.value)} placeholder={t('Add a comment...', 'Añade un comentario...')} aria-label={t('Add a comment', 'Añade un comentario')} maxLength={500} />
               {err && <p className="err" role="alert">{err}</p>}
               <button className="btn acc" disabled={!text.trim() || sending}>{sending ? t('Sending…', 'Enviando…') : t('Comment', 'Comentar')}</button>
             </form>
